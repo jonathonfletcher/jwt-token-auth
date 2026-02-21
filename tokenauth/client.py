@@ -25,7 +25,6 @@ import paramiko.message
 
 from .common import JWTHelper, TokenPCKE
 
-# ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse('https://dev.castabouts.net/nonce')
 ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse('http://127.0.0.1:5055/nonce')
 JWKS_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path='/jwks')
 VERIFY_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path='/verify')
@@ -40,7 +39,7 @@ class Token:
         self.access_token_str = access_token_str
         self.jwk = jwk
         self.decoded_token = self.jwk.verify(self.access_token_str)
-        if isinstance(self.decoded_token, bytes) or isinstance(self.decoded_token, str):
+        if isinstance(self.decoded_token, (bytes, str)):
             self.decoded_token = json.loads(self.decoded_token)
 
     @property
@@ -68,7 +67,6 @@ class Token:
 
     def __repr__(self):
         return self.__str__()
-        return self.access_token_str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,7 +78,6 @@ class TokenHTTPResult:
 class TokenHTTPHelper:
 
     timeout_expiry: datetime.datetime
-    token_duration: typing.Final = 300
     timeout: float
     logger: logging.Logger
 
@@ -146,12 +143,11 @@ class TokenClient:
     def __init__(self, /, logger: logging.Logger | None = None):
         self.logger = logger or logging.getLogger(__name__)
 
-        self.transport = TokenHTTPHelper()
-
-        self.token_endpoint = ACCESS_ENDPOINT
-        self.jwks = self._get_jwks(JWKS_ENDPOINT)
-
         self.client_id = None
+        self.transport = TokenHTTPHelper()
+        self.private_key = None
+        self.jwks = self._get_jwks(JWKS_ENDPOINT)
+        self.token_endpoint = ACCESS_ENDPOINT
 
         self._access_token = None
 
@@ -161,9 +157,6 @@ class TokenClient:
         self.client_id = None
 
         agent = paramiko.agent.Agent()
-        if not agent:
-            return False
-
         for agent_key in agent.get_keys():
             if agent_key.fingerprint == fingerprint:
                 self.private_key = agent_key
@@ -181,12 +174,12 @@ class TokenClient:
         response = self.transport.get(endpoint)
         if response.status in [http.HTTPStatus.OK]:
             jwks = response.data
-            if isinstance(jwks, list):
-                jwks = list(map(lambda x: JWTHelper(self.logger, key=jose.jwk.construct(x)), jwks))
-            elif isinstance(jwks, dict):
+            if isinstance(jwks, dict):
                 jwks = [JWTHelper(self.logger, key=jose.jwk.construct(jwks))]
-            elif jwks is None:
-                jwks = []
+            elif isinstance(jwks, list):
+                jwks = list(map(lambda x: JWTHelper(self.logger, key=jose.jwk.construct(x)), jwks))
+        if jwks is None:
+            jwks = []
         return jwks
 
     def _get_decoded_token(self, access_token: str, /) -> Token | None:

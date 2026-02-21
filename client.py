@@ -24,4 +24,3 @@ if __name__ == '__main__':
             print(f'{token.ipn=}')
             print(f'{token.valid=}')
             print(f'{tc.verify(token)=}')
-    pass

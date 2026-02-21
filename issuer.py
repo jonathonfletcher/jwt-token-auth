@@ -55,7 +55,6 @@ async def _before_serving() -> None:
 @app.after_serving
 async def _after_serving() -> None:
     keystore.clear()
-    pass
 
 
 if __name__ == "__main__":

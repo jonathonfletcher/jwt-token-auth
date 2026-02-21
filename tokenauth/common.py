@@ -35,17 +35,14 @@ class JWTHelper:
         key = key or self._generate_key()
         if not key.is_public():
             self._private_key = key
-            assert any([self._private_key is None, not self._private_key.is_public()])
         self._public_key = key.public_key()
-        assert self._public_key.is_public()
-        pass
 
     def public_key(self) -> jose.backends.base.Key:
         return self._public_key
 
     def sign(self, claims: bytes | typing.Mapping[str, typing.Any], /) -> str:
         if not self._private_key:
-            raise jose.JWSError('no private key]')
+            raise jose.JWSError('no private key')
         else:
             private_key: typing.Final = self._private_key.to_dict()
             return jose.jws.sign(claims, private_key, algorithm=private_key['alg'])
@@ -96,7 +93,7 @@ class TokenPCKE:
 class TokenUtils:
 
     @staticmethod
-    def read_signing_key(filename: os.PathLike) -> jose.backends.base.Key:
+    def read_signing_key(filename: os.PathLike) -> jose.backends.base.Key | None:
         if os.path.exists(filename):
             with open(filename) as ifp:
                 tkey = ecdsa.SigningKey.from_pem(ifp.read())

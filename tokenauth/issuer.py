@@ -37,10 +37,10 @@ class TokenIssuerDict:
     def __setitem__(self, key, value):
         self.cache[key] = value
         self.cache.move_to_end(key)
+        if len(self.cache) > self.maxsize:
+            self.cache.popitem(last=False)
 
     def __getitem__(self, key) -> TokenIssuerItem:
-        if len(self.cache) > self.maxsize:
-            self.cache.popitem(0)
         return self.cache[key]
 
     def __delitem__(self, key):
@@ -61,7 +61,7 @@ class TokenIssuerKeyStore:
         self.keys = dict()
 
     def add(self, key: str, /):
-        key_type, key_base64 = key.split(maxsplit=2)
+        key_type, key_base64 = key.split()[:2]
         public_key = paramiko.PKey.from_type_string(key_type, base64.b64decode(key_base64))
         self.keys[public_key.fingerprint] = public_key
 
@@ -109,7 +109,6 @@ class TokenIssuer:
             app.add_url_rule(self.nonce_route, view_func=self.route_nonce_post, methods=["POST"])
             app.add_url_rule(self.jwks_route, view_func=self.route_jwks_get, methods=["GET"])
             app.add_url_rule(self.verify_route, view_func=self.route_verify_get, methods=["GET"])
-            pass
 
         @self.app.after_serving
         async def _teardown_routes() -> None:
@@ -169,7 +168,7 @@ class TokenIssuer:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         data_required_keys = {'client_id', 'state', 'code', 'code_verifier'}
-        if set(data.keys()).intersection(data_required_keys) != data_required_keys:
+        if not data_required_keys <= data.keys():
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         state = pcke_code_verifier = nonce_signature = None
