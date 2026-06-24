@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import collections.abc
+import dataclasses
 import datetime
 import hashlib
 import hmac
@@ -16,10 +17,7 @@ import ecdsa
 import jose.backends
 import jose.backends.cryptography_backend
 import jose.constants
-import jose.jwe
-import jose.jwk
 import jose.jws
-import jose.utils
 
 
 class JWTHelper:
@@ -105,6 +103,72 @@ class TokenUtils:
         return None
 
 
+@dataclasses.dataclass(frozen=True)
+class AccessClaims:
+
+    iat: int
+    exp: int
+    ipn: str
+    ses: str
+    sub: str | None = None
+
+    @classmethod
+    def issue(
+        cls,
+        duration: datetime.timedelta,
+        network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+        /,
+        subject: str | None = None,
+    ) -> typing.Self:
+        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        return cls(
+            iat=int(now.timestamp()),
+            exp=int((now + duration).timestamp()),
+            ipn=str(network),
+            ses=secrets.token_urlsafe(32),
+            sub=subject,
+        )
+
+    def to_json(self) -> bytes:
+        claims = dataclasses.asdict(self)
+        if self.sub is None:
+            del claims["sub"]  # operator-issued network tokens carry no subject
+        return json.dumps(claims).encode()
+
+    @classmethod
+    def from_payload(cls, payload: bytes | str | typing.Mapping[str, typing.Any], /) -> typing.Self | None:
+
+        if isinstance(payload, (bytes, str)):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                return None
+        if not isinstance(payload, dict):
+            return None
+        try:
+            return cls(
+                iat=int(payload["iat"]),
+                exp=int(payload["exp"]),
+                ipn=str(payload["ipn"]),
+                ses=str(payload["ses"]),
+                sub=payload.get("sub"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @property
+    def issued_at(self) -> datetime.datetime:
+        return datetime.datetime.fromtimestamp(self.iat, datetime.timezone.utc)
+
+    @property
+    def expires_at(self) -> datetime.datetime:
+        return datetime.datetime.fromtimestamp(self.exp, datetime.timezone.utc)
+
+    @property
+    def network(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+        return ipaddress.ip_network(self.ipn)
+
+
 class TokenVerifier:
 
     @staticmethod
@@ -119,38 +183,22 @@ class TokenVerifier:
         if isinstance(public_key, jose.backends.base.Key):
             public_key = public_key.to_dict()
 
-        decoded_access_token = jose.jws.verify(access_token, public_key, public_key["alg"])
-        if not decoded_access_token:
+        claims = AccessClaims.from_payload(jose.jws.verify(access_token, public_key, public_key["alg"]))
+        if claims is None:
             return False
 
-        try:
-            decoded_access_token = json.loads(decoded_access_token)
-        except Exception:
+        if subject_validator is not None and claims.sub is not None and not subject_validator(claims.sub):
             return False
-
-        if not isinstance(decoded_access_token, dict):
-            return False
-
-        if subject_validator is not None:
-            token_subject = decoded_access_token.get("sub")
-            if token_subject is not None and not subject_validator(token_subject):
-                return False
 
         now = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).timestamp()
-        token_iat = decoded_access_token.get("iat", 0)
-        if token_iat > now:
+        if claims.iat > now:
             return False
-
-        token_exp = decoded_access_token.get("exp", 0)
-        if token_exp <= now:
+        if claims.exp <= now:
             return False
 
         try:
-            token_ip_network = ipaddress.ip_network(decoded_access_token.get("ipn", ""))
+            token_ip_network = claims.network
         except ValueError:
             return False
 
-        if client_ip not in token_ip_network:
-            return False
-
-        return True
+        return client_ip in token_ip_network

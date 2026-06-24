@@ -14,7 +14,7 @@ import paramiko.agent
 import paramiko.message
 import quart
 
-from .common import AsyncJWTHelper, TokenPKCE, TokenVerifier
+from .common import AccessClaims, AsyncJWTHelper, TokenPKCE, TokenVerifier
 
 
 @dataclasses.dataclass(frozen=True)
@@ -23,6 +23,26 @@ class TokenIssuerItem:
     state: str
     pkce_code_challenge: str
     nonce: str
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenRequest:
+
+    grant_type: str
+    client_id: str
+    state: str
+    code: str
+    code_verifier: str
+
+    @classmethod
+    def from_request(cls, data: typing.Any, /) -> typing.Self | None:
+        if not isinstance(data, dict):
+            return None
+        if data.keys() != {field.name for field in dataclasses.fields(cls)}:
+            return None
+        if not all(isinstance(value, str) and value for value in data.values()):
+            return None
+        return cls(**data)
 
 
 # https://docs.python.org/3/library/collections.html#collections.OrderedDict
@@ -124,20 +144,7 @@ class TokenIssuer:
         subject: str | None = None,
     ) -> str:
 
-        now = datetime.datetime.now(tz=datetime.timezone.utc)
-        access_claims_dict: typing.Final = {
-            "iat": int(now.timestamp()),
-            "exp": int((now + duration).timestamp()),
-            "ipn": str(network),
-            "ses": secrets.token_urlsafe(32),
-        }
-        # Bind the token to the client identity (SSH key fingerprint) so it is
-        # attributable and can be revoked per-client. Operator-issued network
-        # tokens leave this unset.
-        if subject is not None:
-            access_claims_dict["sub"] = subject
-        access_claims_json = json.dumps(access_claims_dict).encode()
-        return await self.signer.sign(access_claims_json)
+        return await self.signer.sign(AccessClaims.issue(duration, network, subject).to_json())
 
     async def route_nonce_get(self) -> quart.ResponseReturnValue:
 
@@ -174,25 +181,15 @@ class TokenIssuer:
         except json.JSONDecodeError:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
-        if not isinstance(data, dict):
+        token_request = TokenRequest.from_request(data)
+        if token_request is None:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
-        data_required_keys = {"client_id", "state", "code", "code_verifier"}
-        if not data_required_keys <= data.keys():
-            quart.abort(http.HTTPStatus.BAD_REQUEST)
-
-        state = pkce_code_verifier = nonce_signature = None
-        if isinstance(data, dict):
-            state = data.get("state")
-            pkce_code_verifier = data.get("code_verifier")
-            nonce_signature = data.get("code")
-            if isinstance(nonce_signature, str):
-                try:
-                    nonce_signature = base64.urlsafe_b64decode(nonce_signature.encode())
-                except ValueError:
-                    quart.abort(http.HTTPStatus.BAD_REQUEST)
-
-        if not all([state, pkce_code_verifier, nonce_signature]):
+        state: typing.Final = token_request.state
+        pkce_code_verifier: typing.Final = token_request.code_verifier
+        try:
+            nonce_signature: typing.Final = base64.urlsafe_b64decode(token_request.code.encode())
+        except ValueError:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         cache_item = self.cacher.get(state)

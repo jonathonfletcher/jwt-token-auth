@@ -24,7 +24,7 @@ import jose.utils
 import paramiko.agent
 import paramiko.message
 
-from .common import JWTHelper, TokenPKCE
+from .common import AccessClaims, JWTHelper, TokenPKCE
 
 ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055/nonce")
 JWKS_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/jwks")
@@ -34,34 +34,32 @@ VERIFY_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/verify")
 class Token:
 
     access_token_str: str
-    decoded_token: dict
+    claims: AccessClaims | None
 
     def __init__(self, access_token_str: str, jwk: jose.backends.base.Key, /):
         self.access_token_str = access_token_str
         self.jwk = jwk
-        self.decoded_token = self.jwk.verify(self.access_token_str)
-        if isinstance(self.decoded_token, (bytes, str)):
-            self.decoded_token = json.loads(self.decoded_token)
+        self.claims = AccessClaims.from_payload(self.jwk.verify(self.access_token_str))
 
     @property
-    def iat(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.decoded_token.get("iat", 0), datetime.timezone.utc)
+    def iat(self) -> datetime.datetime | None:
+        return self.claims.issued_at if self.claims else None
 
     @property
-    def exp(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.decoded_token.get("exp", 0), datetime.timezone.utc)
+    def exp(self) -> datetime.datetime | None:
+        return self.claims.expires_at if self.claims else None
 
     @property
-    def ipn(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
-        return ipaddress.ip_network(self.decoded_token.get("ipn", "127.0.0.1/31"))
+    def ipn(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+        return self.claims.network if self.claims else None
 
     @property
     def valid(self) -> bool:
-        if not all([self.access_token_str, self.decoded_token]):
+        if self.claims is None or not self.access_token_str:
             return False
 
         now = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0)
-        return all([self.iat <= now, self.exp > now])
+        return self.claims.issued_at <= now and self.claims.expires_at > now
 
     def __str__(self):
         return self.access_token_str
