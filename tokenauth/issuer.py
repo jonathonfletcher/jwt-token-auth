@@ -187,7 +187,10 @@ class TokenIssuer:
             pkce_code_verifier = data.get("code_verifier")
             nonce_signature = data.get("code")
             if isinstance(nonce_signature, str):
-                nonce_signature = base64.urlsafe_b64decode(nonce_signature.encode())
+                try:
+                    nonce_signature = base64.urlsafe_b64decode(nonce_signature.encode())
+                except ValueError:
+                    quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         if not all([state, pkce_code_verifier, nonce_signature]):
             quart.abort(http.HTTPStatus.BAD_REQUEST)
