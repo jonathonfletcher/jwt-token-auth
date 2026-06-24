@@ -2,6 +2,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime
+import hmac
 import http.client
 import inspect
 import ipaddress
@@ -23,11 +24,11 @@ import jose.utils
 import paramiko.agent
 import paramiko.message
 
-from .common import JWTHelper, TokenPCKE
+from .common import JWTHelper, TokenPKCE
 
-ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse('http://127.0.0.1:5055/nonce')
-JWKS_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path='/jwks')
-VERIFY_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path='/verify')
+ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055/nonce")
+JWKS_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/jwks")
+VERIFY_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/verify")
 
 
 class Token:
@@ -44,15 +45,15 @@ class Token:
 
     @property
     def iat(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.decoded_token.get('iat', 0), datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(self.decoded_token.get("iat", 0), datetime.timezone.utc)
 
     @property
     def exp(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.decoded_token.get('exp', 0), datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(self.decoded_token.get("exp", 0), datetime.timezone.utc)
 
     @property
     def ipn(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
-        return ipaddress.ip_network(self.decoded_token.get('ipn', '127.0.0.1/31'))
+        return ipaddress.ip_network(self.decoded_token.get("ipn", "127.0.0.1/31"))
 
     @property
     def valid(self) -> bool:
@@ -86,7 +87,13 @@ class TokenHTTPHelper:
         self.timeout_expiry = datetime.datetime.now(tz=datetime.timezone.utc) - datetime.timedelta(seconds=1)
         self.timeout = timeout
 
-    def _request(self, url: str | urllib.parse.ParseResult, method: str, headers: dict[str, str], data: bytes | dict | None = None) -> TokenHTTPResult:
+    def _request(
+        self,
+        url: str | urllib.parse.ParseResult,
+        method: str,
+        headers: dict[str, str],
+        data: bytes | dict | None = None,
+    ) -> TokenHTTPResult:
         if isinstance(url, urllib.parse.ParseResult):
             url = url.geturl()
 
@@ -100,11 +107,16 @@ class TokenHTTPHelper:
                 with urllib.request.urlopen(req, timeout=self.timeout) as res:
                     if isinstance(res, http.client.HTTPResponse):
                         if res.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]:
-                            content = b''
+                            content = b""
                             if res.status in [http.HTTPStatus.OK]:
                                 content = bytes(res.read()).decode()
-                                content_type = res.getheader('Content-Type', '')
-                                if any([content_type.find('application/json') >= 0, content_type.find('text/plain') >= 0]):
+                                content_type = res.getheader("Content-Type", "")
+                                if any(
+                                    [
+                                        content_type.find("application/json") >= 0,
+                                        content_type.find("text/plain") >= 0,
+                                    ]
+                                ):
                                     with contextlib.suppress(json.decoder.JSONDecodeError):
                                         content = json.loads(content)
                             result_status = res.status
@@ -112,7 +124,9 @@ class TokenHTTPHelper:
             except urllib.error.HTTPError as ex:
                 result_status = ex.code
                 if ex.code not in [http.HTTPStatus.NOT_FOUND]:
-                    self.logger.error(f"{self.__class__.__name__}.{inspect.currentframe().f_code.co_name}: {ex=}")
+                    self.logger.error(
+                        f"{self.__class__.__name__}.{inspect.currentframe().f_code.co_name}: {ex=}"
+                    )
             except urllib.error.URLError:
                 result_status = http.HTTPStatus.REQUEST_TIMEOUT
                 self.timeout_expiry = now + datetime.timedelta(seconds=1)
@@ -121,12 +135,16 @@ class TokenHTTPHelper:
 
         return TokenHTTPResult(result_status, result_data)
 
-    def get(self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None) -> TokenHTTPResult:
+    def get(
+        self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None
+    ) -> TokenHTTPResult:
         headers = headers or {}
-        return self._request(url, 'GET', headers=headers)
+        return self._request(url, "GET", headers=headers)
 
     def post(self, url: str | urllib.parse.ParseResult, data: dict, /) -> TokenHTTPResult:
-        return self._request(url, 'POST', {'Content-Type': 'application/json'}, data=json.dumps(data).encode())
+        return self._request(
+            url, "POST", {"Content-Type": "application/json"}, data=json.dumps(data).encode()
+        )
 
 
 class TokenClient:
@@ -199,17 +217,19 @@ class TokenClient:
         if not self.private_key:
             return None
 
-        pcke: typing.Final = TokenPCKE()
+        pkce: typing.Final = TokenPKCE()
         client_state: typing.Final = secrets.token_urlsafe(32)
 
         nonce_request_query = {
-            'response_type': 'code',
-            'client_id': self.client_id,
-            'state': client_state,
-            'code_challenge': pcke.challenge,
-            'code_challenge_method': pcke.method
+            "response_type": "code",
+            "client_id": self.client_id,
+            "state": client_state,
+            "code_challenge": pkce.challenge,
+            "code_challenge_method": pkce.method,
         }
-        nonce_response = self.transport.get(self.token_endpoint._replace(query=urllib.parse.urlencode(nonce_request_query)))
+        nonce_response = self.transport.get(
+            self.token_endpoint._replace(query=urllib.parse.urlencode(nonce_request_query))
+        )
 
         nonce_token = None
         if nonce_response.status in [http.HTTPStatus.OK]:
@@ -228,9 +248,10 @@ class TokenClient:
         if not all([jwk, decoded_nonce_token]):
             return None
 
-        assert client_state == decoded_nonce_token.get('state')
+        if not hmac.compare_digest(client_state, decoded_nonce_token.get("state") or ""):
+            return None
 
-        nonce = decoded_nonce_token.get('nonce')
+        nonce = decoded_nonce_token.get("nonce")
         if isinstance(nonce, str):
             nonce = nonce.encode()
 
@@ -244,10 +265,10 @@ class TokenClient:
 
         nonce_post_body: typing.Final = {
             "grant_type": "authorization_code",
-            'client_id': self.client_id,
-            'state': client_state,
+            "client_id": self.client_id,
+            "state": client_state,
             "code": base64.urlsafe_b64encode(signature).decode(),
-            'code_verifier': pcke.verifier
+            "code_verifier": pkce.verifier,
         }
 
         post_response = self.transport.post(self.token_endpoint, nonce_post_body)
@@ -257,7 +278,9 @@ class TokenClient:
 
     def verify(self, token: Token | str) -> bool:
         if token:
-            post_response = self.transport.get(JWKS_ENDPOINT._replace(path='/verify'), headers={'Authorization': f"Bearer {token!s}"})
+            post_response = self.transport.get(
+                JWKS_ENDPOINT._replace(path="/verify"), headers={"Authorization": f"Bearer {token!s}"}
+            )
             return post_response.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]
         return False
 

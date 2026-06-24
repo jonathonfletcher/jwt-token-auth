@@ -13,8 +13,7 @@ import hypercorn.config
 import hypercorn.middleware
 import quart
 
-from tokenauth import (AsyncJWTHelper, TokenIssuer, TokenIssuerKeyStore,
-                       TokenUtils)
+from tokenauth import AsyncJWTHelper, TokenIssuer, TokenIssuerKeyStore, TokenUtils
 
 BASEDIR: typing.Final = os.path.dirname(os.path.realpath(__file__))
 
@@ -25,23 +24,28 @@ for handler in app.logger.handlers:
     if isinstance(handler, logging.StreamHandler):
         app.logger.removeHandler(handler)
 handler = colorlog.StreamHandler()
-handler.setFormatter(colorlog.ColoredFormatter('%(log_color)s[%(asctime)s] %(levelname)s in %(module)s: %(message)s'))
+handler.setFormatter(
+    colorlog.ColoredFormatter("%(log_color)s[%(asctime)s] %(levelname)s in %(module)s: %(message)s")
+)
 app.logger.addHandler(handler)
 
-app.config.from_mapping({
-    "DEBUG": False,
-    "PORT": 5555,
-    "SECRET_KEY": uuid.uuid4().hex,
-    "SESSION_COOKIE_HTTPONLY": True,
-    "TEMPLATES_AUTO_RELOAD": True,
-    "SEND_FILE_MAX_AGE_DEFAULT": 30,
-    "MAX_CONTENT_LENGTH": 8 * 1024,
-    "BODY_TIMEOUT": 15,
-    "RESPONSE_TIMEOUT": 15,
-})
+app.config.from_mapping(
+    {
+        "DEBUG": False,
+        "PORT": 5555,
+        "SECRET_KEY": uuid.uuid4().hex,
+        "SESSION_COOKIE_HTTPONLY": True,
+        "TEMPLATES_AUTO_RELOAD": True,
+        "SEND_FILE_MAX_AGE_DEFAULT": 30,
+        "MAX_CONTENT_LENGTH": 8 * 1024,
+        "BODY_TIMEOUT": 15,
+        "RESPONSE_TIMEOUT": 15,
+        "TRUSTED_PROXY_HOPS": 0,
+    }
+)
 
 
-keyfile = pathlib.Path(os.path.join(BASEDIR, 'signingkey.txt'))
+keyfile = pathlib.Path(os.path.join(BASEDIR, "signingkey.txt"))
 signer: typing.Final = AsyncJWTHelper(app.logger, key=TokenUtils.read_signing_key(keyfile))
 keystore: typing.Final = TokenIssuerKeyStore()
 issuer = TokenIssuer(app, signer, keystore)
@@ -59,10 +63,12 @@ async def _after_serving() -> None:
 
 if __name__ == "__main__":
 
-    network_access_token = asyncio.run(issuer.generate_access_token(datetime.timedelta(days=7), ipaddress.ip_network("192.168.0.0/24")))
-    print(f'{network_access_token=}')
+    network_access_token = asyncio.run(
+        issuer.generate_access_token(datetime.timedelta(days=7), ipaddress.ip_network("192.168.0.0/24"))
+    )
+    print(f"{network_access_token=}")
 
-    with open(os.path.join(BASEDIR, 'clientkeys.txt')) as ifp:
+    with open(os.path.join(BASEDIR, "clientkeys.txt")) as ifp:
         for ifpline in ifp.readlines():
             pubkey_type, pubkey_data = str(ifpline.strip()).split()[:2]
             keystore.add(" ".join([pubkey_type, pubkey_data]))
@@ -89,9 +95,15 @@ if __name__ == "__main__":
 
         async def async_main():
 
-            app.asgi_app = hypercorn.middleware.ProxyFixMiddleware(
-                app.asgi_app
-            )
+            trusted_proxy_hops: typing.Final = app.config.get("TRUSTED_PROXY_HOPS", 0)
+            if trusted_proxy_hops > 0:
+                app.asgi_app = hypercorn.middleware.ProxyFixMiddleware(
+                    app.asgi_app, mode="legacy", trusted_hops=trusted_proxy_hops
+                )
+            else:
+                app.logger.info(
+                    "TRUSTED_PROXY_HOPS=0: ignoring X-Forwarded-For, using peer address for token IP scope"
+                )
 
             await hypercorn.asyncio.serve(app, config)
 

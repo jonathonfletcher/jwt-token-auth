@@ -14,14 +14,14 @@ import paramiko.agent
 import paramiko.message
 import quart
 
-from .common import AsyncJWTHelper, TokenPCKE, TokenVerifier
+from .common import AsyncJWTHelper, TokenPKCE, TokenVerifier
 
 
 @dataclasses.dataclass(frozen=True)
 class TokenIssuerItem:
     client_id: str
     state: str
-    pcke_code_challenge: str
+    pkce_code_challenge: str
     nonce: str
 
 
@@ -83,14 +83,16 @@ class TokenIssuer:
     jwks_route: str
     verify_route: str
 
-    def __init__(self,
-                 app: quart.Quart,
-                 signer: AsyncJWTHelper,
-                 keystore: TokenIssuerKeyStore,
-                 /,
-                 nonce_route: str = '/nonce',
-                 jwks_route: str = '/jwks',
-                 verify_route: str = '/verify') -> None:
+    def __init__(
+        self,
+        app: quart.Quart,
+        signer: AsyncJWTHelper,
+        keystore: TokenIssuerKeyStore,
+        /,
+        nonce_route: str = "/nonce",
+        jwks_route: str = "/jwks",
+        verify_route: str = "/verify",
+    ) -> None:
 
         self.app: typing.Final = app
         self.logger: typing.Final = app.logger
@@ -114,7 +116,13 @@ class TokenIssuer:
         async def _teardown_routes() -> None:
             self.cacher.clear()
 
-    async def generate_access_token(self, duration: datetime.timedelta, network: ipaddress.IPv4Network | ipaddress.IPv6Network, /) -> str:
+    async def generate_access_token(
+        self,
+        duration: datetime.timedelta,
+        network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+        /,
+        subject: str | None = None,
+    ) -> str:
 
         now = datetime.datetime.now(tz=datetime.timezone.utc)
         access_claims_dict: typing.Final = {
@@ -123,31 +131,33 @@ class TokenIssuer:
             "ipn": str(network),
             "ses": secrets.token_urlsafe(32),
         }
-        # access_claims_dict.update({
-        #     "iss": "issuer",
-        #     "sub": "subject",
-        # })
+        # Bind the token to the client identity (SSH key fingerprint) so it is
+        # attributable and can be revoked per-client. Operator-issued network
+        # tokens leave this unset.
+        if subject is not None:
+            access_claims_dict["sub"] = subject
         access_claims_json = json.dumps(access_claims_dict).encode()
         return await self.signer.sign(access_claims_json)
 
     async def route_nonce_get(self) -> quart.ResponseReturnValue:
 
-        query_required_keys = {'client_id', 'state', 'code_challenge'}
+        query_required_keys = {"client_id", "state", "code_challenge"}
         for key in query_required_keys:
             if not quart.request.args.get(key):
                 quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         nonce_claim: typing.Final = {
-            'client_id': quart.request.args.get('client_id'),
+            "client_id": quart.request.args.get("client_id"),
             "nonce": secrets.token_urlsafe(16),
-            'state': quart.request.args.get('state'),
+            "state": quart.request.args.get("state"),
         }
 
-        self.cacher[nonce_claim['state']] = TokenIssuerItem(
-            client_id=nonce_claim['client_id'],
-            state=nonce_claim['state'],
-            pcke_code_challenge=quart.request.args.get('code_challenge', ''),
-            nonce=nonce_claim['nonce'])
+        self.cacher[nonce_claim["state"]] = TokenIssuerItem(
+            client_id=nonce_claim["client_id"],
+            state=nonce_claim["state"],
+            pkce_code_challenge=quart.request.args.get("code_challenge", ""),
+            nonce=nonce_claim["nonce"],
+        )
 
         return await self.signer.sign(nonce_claim)
 
@@ -167,19 +177,19 @@ class TokenIssuer:
         if not isinstance(data, dict):
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
-        data_required_keys = {'client_id', 'state', 'code', 'code_verifier'}
+        data_required_keys = {"client_id", "state", "code", "code_verifier"}
         if not data_required_keys <= data.keys():
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
-        state = pcke_code_verifier = nonce_signature = None
+        state = pkce_code_verifier = nonce_signature = None
         if isinstance(data, dict):
-            state = data.get('state')
-            pcke_code_verifier = data.get('code_verifier')
-            nonce_signature = data.get('code')
+            state = data.get("state")
+            pkce_code_verifier = data.get("code_verifier")
+            nonce_signature = data.get("code")
             if isinstance(nonce_signature, str):
                 nonce_signature = base64.urlsafe_b64decode(nonce_signature.encode())
 
-        if not all([state, pcke_code_verifier, nonce_signature]):
+        if not all([state, pkce_code_verifier, nonce_signature]):
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         cache_item = self.cacher.get(state)
@@ -189,8 +199,8 @@ class TokenIssuer:
         # explicit delete so there can only be one attempt.
         del self.cacher[state]
 
-        pcke = TokenPCKE(cache_item.pcke_code_challenge)
-        if not pcke.verify(pcke_code_verifier):
+        pkce = TokenPKCE(cache_item.pkce_code_challenge)
+        if not pkce.verify(pkce_code_verifier):
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         remote_client_id = None
@@ -210,16 +220,20 @@ class TokenIssuer:
         if not remote_public_key.verify_ssh_sig(nonce, signature_msg):
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
-        return await self.generate_access_token(datetime.timedelta(hours=12), ipaddress.ip_network(quart.request.remote_addr))
+        return await self.generate_access_token(
+            datetime.timedelta(hours=12),
+            ipaddress.ip_network(quart.request.remote_addr),
+            subject=remote_client_id,
+        )
 
     async def route_jwks_get(self) -> quart.ResponseReturnValue:
         pubk = await self.signer.public_key()
-        jwks = [pubk.to_dict() | {'use': 'sig'}]
+        jwks = [pubk.to_dict() | {"use": "sig"}]
         return jwks
 
     async def route_verify_get(self) -> quart.ResponseReturnValue:
 
-        authorization_header = quart.request.headers.get('authorization')
+        authorization_header = quart.request.headers.get("authorization")
         if not authorization_header:
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
@@ -227,7 +241,12 @@ class TokenIssuer:
         if not access_token:
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
-        if not await TokenVerifier.verify_token(access_token, ipaddress.ip_address(quart.request.remote_addr), await self.signer.public_key()):
+        if not await TokenVerifier.verify_token(
+            access_token,
+            ipaddress.ip_address(quart.request.remote_addr),
+            await self.signer.public_key(),
+            subject_validator=lambda sub: self.keystore.get(sub) is not None,
+        ):
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
-        return ''
+        return ""

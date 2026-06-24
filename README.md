@@ -19,7 +19,7 @@ Example of a candidate approach for API keys. This approach:
 
 5. Verification requires only the issuer public key and a token provided (and signed) by the issuer. The issuer is not required to be available in order to verify an issued token.
 
-5. Auth exchange is based on OAUTH, with client_id and PCKE, but with only two counterparties - the client and the issuer.
+5. Auth exchange is based on OAUTH, with client_id and PKCE, but with only two counterparties - the client and the issuer.
 
 
 ## Requirements
@@ -37,7 +37,7 @@ if tc.use('SHA256:<HASH>'):
 
 ### Token Issue Internals
 
-1. Client GETs a nonce from the issuer, also providing the client_id (the public ssh key hash), and also a state + PCKE challenge as part of the request.
+1. Client GETs a nonce from the issuer, also providing the client_id (the public ssh key hash), and also a state + PKCE challenge as part of the request.
 
 2. Issuer responses with a nonce (16 bytes of random data) and the state provided by the client, all signed with the Issuer's private key.
 
@@ -45,9 +45,9 @@ if tc.use('SHA256:<HASH>'):
 
 3. Client uses ssh agent to sign the nonce.
 
-4. Client POSTS the signed nonce data, the state + PCKE verifier.
+4. Client POSTS the signed nonce data, the state + PKCE verifier.
 
-5. Issuer verifies the PCKE verifier and the signature on the signed data.
+5. Issuer verifies the PKCE verifier and the signature on the signed data.
 
 6. Issuer generates claim for the client (a dictionary) with timestamps and network, signs this with the Issuer's private key, and issues the result as a token to the client.
 
@@ -77,11 +77,11 @@ if TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
  - GET `/nonce`
 
-    initial nonce generation and private storage of the nonce, PCKE challenge, and client_id
+    initial nonce generation and private storage of the nonce, PKCE challenge, and client_id
 
  - POST `/nonce`
 
-    verification of client's data (signature, PCKE, etc). token issue
+    verification of client's data (signature, PKCE, etc). token issue
 
  - GET `/jwks`
 

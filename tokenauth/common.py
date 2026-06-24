@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import collections.abc
 import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -42,14 +44,14 @@ class JWTHelper:
 
     def sign(self, claims: bytes | typing.Mapping[str, typing.Any], /) -> str:
         if not self._private_key:
-            raise jose.JWSError('no private key')
+            raise jose.JWSError("no private key")
         else:
             private_key: typing.Final = self._private_key.to_dict()
-            return jose.jws.sign(claims, private_key, algorithm=private_key['alg'])
+            return jose.jws.sign(claims, private_key, algorithm=private_key["alg"])
 
     def verify(self, token: str, /) -> bytes | typing.Mapping[str, typing.Any]:
         public_key: typing.Final = self._public_key.to_dict()
-        return jose.jws.verify(token, public_key, public_key['alg'], verify=True)
+        return jose.jws.verify(token, public_key, public_key["alg"], verify=True)
 
 
 class AsyncJWTHelper:
@@ -69,11 +71,11 @@ class AsyncJWTHelper:
         return await asyncio.to_thread(self.helper.verify, token)
 
 
-class TokenPCKE:
+class TokenPKCE:
 
     challenge: str | None
     verifier: str
-    method: str = 'S256'
+    method: str = "S256"
 
     def __init__(self, challenge: str | None = None):
         self.challenge = challenge
@@ -87,7 +89,7 @@ class TokenPCKE:
         sha256: typing.Final = hashlib.sha256()
         sha256.update(verifier.encode())
         challenge = base64.urlsafe_b64encode(sha256.digest()).decode().replace("=", "")
-        return self.challenge == challenge
+        return hmac.compare_digest(self.challenge or "", challenge)
 
 
 class TokenUtils:
@@ -97,19 +99,27 @@ class TokenUtils:
         if os.path.exists(filename):
             with open(filename) as ifp:
                 tkey = ecdsa.SigningKey.from_pem(ifp.read())
-                return jose.backends.cryptography_backend.CryptographyECKey(tkey, jose.constants.ALGORITHMS.ES256)
+                return jose.backends.cryptography_backend.CryptographyECKey(
+                    tkey, jose.constants.ALGORITHMS.ES256
+                )
         return None
 
 
 class TokenVerifier:
 
     @staticmethod
-    async def verify_token(access_token: str, client_ip: ipaddress.IPv4Address | ipaddress.IPv6Address, public_key: jose.backends.base.Key | dict, /) -> bool:
+    async def verify_token(
+        access_token: str,
+        client_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+        public_key: jose.backends.base.Key | dict,
+        /,
+        subject_validator: collections.abc.Callable[[str], bool] | None = None,
+    ) -> bool:
 
         if isinstance(public_key, jose.backends.base.Key):
             public_key = public_key.to_dict()
 
-        decoded_access_token = jose.jws.verify(access_token, public_key, public_key['alg'])
+        decoded_access_token = jose.jws.verify(access_token, public_key, public_key["alg"])
         if not decoded_access_token:
             return False
 
@@ -121,17 +131,22 @@ class TokenVerifier:
         if not isinstance(decoded_access_token, dict):
             return False
 
+        if subject_validator is not None:
+            token_subject = decoded_access_token.get("sub")
+            if token_subject is not None and not subject_validator(token_subject):
+                return False
+
         now = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).timestamp()
-        token_iat = decoded_access_token.get('iat', 0)
+        token_iat = decoded_access_token.get("iat", 0)
         if token_iat > now:
             return False
 
-        token_exp = decoded_access_token.get('exp', 0)
+        token_exp = decoded_access_token.get("exp", 0)
         if token_exp <= now:
             return False
 
         try:
-            token_ip_network = ipaddress.ip_network(decoded_access_token.get('ipn', ''))
+            token_ip_network = ipaddress.ip_network(decoded_access_token.get("ipn", ""))
         except ValueError:
             return False
 
