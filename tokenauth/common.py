@@ -207,7 +207,12 @@ class TokenVerifier:
         if isinstance(public_key, jose.backends.base.Key):
             public_key = public_key.to_dict()
 
-        claims = AccessClaims.from_payload(jose.jws.verify(access_token, public_key, public_key["alg"]))
+        try:
+            decoded_access_token = jose.jws.verify(access_token, public_key, public_key["alg"])
+        except jose.JWSError:
+            return False
+
+        claims = AccessClaims.from_payload(decoded_access_token)
         if claims is None:
             return False
 
