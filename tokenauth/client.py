@@ -24,11 +24,11 @@ import jose.utils
 import paramiko.agent
 import paramiko.message
 
-from .common import AccessClaims, JWTHelper, TokenPKCE
+from .common import AccessClaims, JWTHelper, TokenAuthConfig, TokenPKCE
 
-ACCESS_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055/nonce")
-JWKS_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/jwks")
-VERIFY_ENDPOINT: typing.Final = ACCESS_ENDPOINT._replace(path="/verify")
+WELL_KNOWN_ENDPOINT: typing.Final = urllib.parse.urlparse(
+    "http://127.0.0.1:5055/.well-known/tokenauth.json"
+)
 
 
 class Token:
@@ -153,19 +153,37 @@ class TokenClient:
     private_key: paramiko.PKey
     jwks: list[JWTHelper]
     token_endpoint: urllib.parse.ParseResult
+    jwks_endpoint: urllib.parse.ParseResult
+    verify_endpoint: urllib.parse.ParseResult
 
     _access_token: Token | None
 
-    def __init__(self, /, logger: logging.Logger | None = None):
+    def __init__(
+        self,
+        /,
+        logger: logging.Logger | None = None,
+        discovery_url: urllib.parse.ParseResult = WELL_KNOWN_ENDPOINT,
+    ):
         self.logger = logger or logging.getLogger(__name__)
 
         self.client_id = None
         self.transport = TokenHTTPHelper()
         self.private_key = None
-        self.jwks = self._get_jwks(JWKS_ENDPOINT)
-        self.token_endpoint = ACCESS_ENDPOINT
+
+        config = self._discover(discovery_url)
+        self.token_endpoint = discovery_url._replace(path=config.nonce_endpoint, query="")
+        self.jwks_endpoint = discovery_url._replace(path=config.jwks_endpoint, query="")
+        self.verify_endpoint = discovery_url._replace(path=config.verify_endpoint, query="")
+        self.jwks = self._get_jwks(self.jwks_endpoint)
 
         self._access_token = None
+
+    def _discover(self, discovery_url: urllib.parse.ParseResult, /) -> TokenAuthConfig:
+        response = self.transport.get(discovery_url)
+        config = TokenAuthConfig.from_dict(response.data) if response.status in [http.HTTPStatus.OK] else None
+        if config is None:
+            raise RuntimeError(f"tokenauth discovery failed at {discovery_url.geturl()}")
+        return config
 
     def use(self, fingerprint: str, /) -> bool:
 
@@ -277,7 +295,7 @@ class TokenClient:
     def verify(self, token: Token | str) -> bool:
         if token:
             post_response = self.transport.get(
-                JWKS_ENDPOINT._replace(path="/verify"), headers={"Authorization": f"Bearer {token!s}"}
+                self.verify_endpoint, headers={"Authorization": f"Bearer {token!s}"}
             )
             return post_response.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]
         return False

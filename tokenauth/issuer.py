@@ -14,7 +14,7 @@ import paramiko.agent
 import paramiko.message
 import quart
 
-from .common import AccessClaims, AsyncJWTHelper, TokenPKCE, TokenVerifier
+from .common import AccessClaims, AsyncJWTHelper, TokenAuthConfig, TokenPKCE, TokenVerifier
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,6 +102,7 @@ class TokenIssuer:
     nonce_route: str
     jwks_route: str
     verify_route: str
+    well_known_route: str
 
     def __init__(
         self,
@@ -112,6 +113,7 @@ class TokenIssuer:
         nonce_route: str = "/nonce",
         jwks_route: str = "/jwks",
         verify_route: str = "/verify",
+        well_known_route: str = "/.well-known/tokenauth.json",
     ) -> None:
 
         self.app: typing.Final = app
@@ -123,10 +125,12 @@ class TokenIssuer:
         self.nonce_route: typing.Final = nonce_route
         self.jwks_route: typing.Final = jwks_route
         self.verify_route: typing.Final = verify_route
+        self.well_known_route: typing.Final = well_known_route
 
         @self.app.before_serving
         async def _setup_routes() -> None:
             self.cacher.clear()
+            app.add_url_rule(self.well_known_route, view_func=self.route_well_known_get, methods=["GET"])
             app.add_url_rule(self.nonce_route, view_func=self.route_nonce_get, methods=["GET"])
             app.add_url_rule(self.nonce_route, view_func=self.route_nonce_post, methods=["POST"])
             app.add_url_rule(self.jwks_route, view_func=self.route_jwks_get, methods=["GET"])
@@ -225,6 +229,13 @@ class TokenIssuer:
             ipaddress.ip_network(quart.request.remote_addr),
             subject=remote_client_id,
         )
+
+    async def route_well_known_get(self) -> quart.ResponseReturnValue:
+        return TokenAuthConfig(
+            nonce_endpoint=self.nonce_route,
+            jwks_endpoint=self.jwks_route,
+            verify_endpoint=self.verify_route,
+        ).to_dict()
 
     async def route_jwks_get(self) -> quart.ResponseReturnValue:
         pubk = await self.signer.public_key()

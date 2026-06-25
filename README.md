@@ -73,15 +73,19 @@ if TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
 ### Issuer
 
-1. Provides four routes:
+1. Provides five routes:
+
+ - GET `.well-known/tokenauth.json`
+
+    provides a json payload with information on the `/nonce` / `/jwks` / `/verify` routes.
 
  - GET `/nonce`
 
-    initial nonce generation and private storage of the nonce, PKCE challenge, and client_id
+    initial nonce generation and private storage of the nonce, PKCE challenge, and client_id.
 
  - POST `/nonce`
 
-    verification of client's data (signature, PKCE, etc). token issue
+    verification of client's data (signature, PKCE, etc). token issue.
 
  - GET `/jwks`
 

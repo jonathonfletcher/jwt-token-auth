@@ -169,6 +169,30 @@ class AccessClaims:
         return ipaddress.ip_network(self.ipn)
 
 
+@dataclasses.dataclass(frozen=True)
+class TokenAuthConfig:
+    """The /.well-known/tokenauth.json discovery document: the route paths a
+    client needs to drive the token exchange. Values are server-relative paths,
+    resolved by the client against the URL it fetched this document from — so the
+    server never has to know its own external host."""
+
+    nonce_endpoint: str
+    jwks_endpoint: str
+    verify_endpoint: str
+
+    def to_dict(self) -> dict[str, str]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: typing.Any, /) -> typing.Self | None:
+        if not isinstance(data, dict):
+            return None
+        try:
+            return cls(**{field.name: str(data[field.name]) for field in dataclasses.fields(cls)})
+        except (KeyError, TypeError):
+            return None
+
+
 class TokenVerifier:
 
     @staticmethod
