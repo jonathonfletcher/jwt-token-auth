@@ -1,0 +1,326 @@
+"""Behaviour tests for tokenauth.
+
+They use only the package's own API, so they hold whichever JOSE library sits underneath.
+No test reaches the network: the issuer runs in-process through Quart's test client.
+"""
+
+import asyncio
+import base64
+import collections.abc
+import concurrent.futures
+import datetime
+import hashlib
+import hmac
+import http
+import ipaddress
+import json
+import logging
+import pathlib
+import typing
+import urllib.parse
+
+import cryptography.hazmat.primitives.asymmetric.ec as cryptography_ec
+import cryptography.hazmat.primitives.serialization as crypto_serialization
+import paramiko
+import pytest
+import quart
+import quart.typing
+
+import tokenauth
+import tokenauth.client
+
+LOGGER: typing.Final = logging.getLogger("tests")
+CLIENT_ADDRESS: typing.Final = "127.0.0.1"
+JWKS_FIELDS: typing.Final = frozenset({"alg", "kty", "crv", "x", "y", "use"})
+
+
+def b64url_uint(value: int, size: int, /) -> str:
+    return base64.urlsafe_b64encode(value.to_bytes(size, "big")).decode().rstrip("=")
+
+
+def expected_jwk(key: cryptography_ec.EllipticCurvePrivateKey, /) -> dict[str, str]:
+    numbers: typing.Final = key.public_key().public_numbers()
+    return {
+        "alg": "ES256",
+        "kty": "EC",
+        "crv": "P-256",
+        "x": b64url_uint(numbers.x, 32),
+        "y": b64url_uint(numbers.y, 32),
+    }
+
+
+def b64url_json(value: dict[str, str], /) -> str:
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+
+def forge(token: str, header: dict[str, str], secret: bytes | None, /) -> str:
+    """Re-sign the token's payload under a different header: unsigned, or HMAC with the given secret."""
+    payload: typing.Final = token.split(".")[1]
+    signing_input: typing.Final = f"{b64url_json(header)}.{payload}"
+    if secret is None:
+        return f"{signing_input}."
+    mac: typing.Final = hmac.new(secret, signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{base64.urlsafe_b64encode(mac).decode().rstrip('=')}"
+
+
+def tamper(token: str, /) -> str:
+    header, payload, signature = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims["ipn"] = "0.0.0.0/0"
+    forged = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"{header}.{forged}.{signature}"
+
+
+class StaticTransport:
+    """Stands in for TokenHTTPHelper: answers successive GETs with fixed results, in order."""
+
+    def __init__(self, *responses: typing.Any) -> None:
+        self.responses: typing.Final = iter(responses)
+
+    def get(
+        self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None
+    ) -> tokenauth.TokenHTTPResult:
+        return tokenauth.TokenHTTPResult(http.HTTPStatus.OK, next(self.responses))
+
+
+class AgentLikeKey:
+    """An in-memory ssh key that signs the way a paramiko AgentKey does: it returns bytes."""
+
+    def __init__(self, key: paramiko.PKey, /) -> None:
+        self.key: typing.Final = key
+
+    @property
+    def fingerprint(self) -> str:
+        return self.key.fingerprint
+
+    def sign_ssh_data(self, data: bytes, /) -> bytes:
+        return self.key.sign_ssh_data(data).asbytes()
+
+
+class BridgeTransport:
+    """Stands in for TokenHTTPHelper: runs the synchronous client's requests
+    against an in-process Quart test client on the event loop that owns it."""
+
+    def __init__(self, client: quart.typing.TestClientProtocol, loop: asyncio.AbstractEventLoop, /) -> None:
+        self.client: typing.Final = client
+        self.loop: typing.Final = loop
+
+    def _run(
+        self,
+        factory: collections.abc.Callable[[], collections.abc.Coroutine[typing.Any, typing.Any, typing.Any]],
+        /,
+    ) -> tokenauth.TokenHTTPResult:
+        future: concurrent.futures.Future[typing.Any] = asyncio.run_coroutine_threadsafe(factory(), self.loop)
+        return future.result(timeout=30)
+
+    async def _result(self, response: typing.Any, /) -> tokenauth.TokenHTTPResult:
+        body: str = (await response.get_data()).decode()
+        data: typing.Any = body
+        if response.mimetype in ("application/json", "text/plain"):
+            data = json.loads(body)
+        return tokenauth.TokenHTTPResult(http.HTTPStatus(response.status_code), data)
+
+    def get(
+        self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None
+    ) -> tokenauth.TokenHTTPResult:
+        parsed: typing.Final = (
+            url if isinstance(url, urllib.parse.ParseResult) else urllib.parse.urlparse(url)
+        )
+
+        async def call() -> tokenauth.TokenHTTPResult:
+            response = await self.client.get(
+                parsed.path,
+                query_string=dict(urllib.parse.parse_qsl(parsed.query)),
+                headers=headers or {},
+                scope_base={"client": (CLIENT_ADDRESS, 50000)},
+            )
+            return await self._result(response)
+
+        return self._run(call)
+
+    def post(
+        self, url: str | urllib.parse.ParseResult, data: dict[str, typing.Any], /
+    ) -> tokenauth.TokenHTTPResult:
+        parsed: typing.Final = (
+            url if isinstance(url, urllib.parse.ParseResult) else urllib.parse.urlparse(url)
+        )
+
+        async def call() -> tokenauth.TokenHTTPResult:
+            response = await self.client.post(
+                parsed.path, json=data, scope_base={"client": (CLIENT_ADDRESS, 50000)}
+            )
+            return await self._result(response)
+
+        return self._run(call)
+
+
+class IssuerFixture:
+    """An issuer app with one registered client ssh key, plus that key."""
+
+    def __init__(self) -> None:
+        self.app: typing.Final = quart.Quart("tests")
+        self.signer: typing.Final = tokenauth.AsyncJWTHelper(LOGGER)
+        self.keystore: typing.Final = tokenauth.TokenIssuerKeyStore()
+        self.issuer: typing.Final = tokenauth.TokenIssuer(self.app, self.signer, self.keystore)
+        self.client_key: typing.Final = paramiko.ECDSAKey.generate()
+        self.keystore.add(f"{self.client_key.get_name()} {self.client_key.get_base64()}")
+
+    def jwks(self) -> list[dict[str, str]]:
+        async def fetch() -> list[dict[str, str]]:
+            async with self.app.test_app() as test_app:
+                response = await test_app.test_client().get("/jwks")
+                return typing.cast(list[dict[str, str]], await response.get_json())
+
+        return asyncio.run(fetch())
+
+    def token(self, network: str = f"{CLIENT_ADDRESS}/32", duration: float = 3600, /) -> str:
+        return asyncio.run(
+            self.issuer.generate_access_token(
+                datetime.timedelta(seconds=duration), ipaddress.ip_network(network)
+            )
+        )
+
+
+def client_with_jwks(monkeypatch: pytest.MonkeyPatch, jwks: typing.Any, /) -> tokenauth.TokenClient:
+    discovery = tokenauth.TokenAuthConfig(
+        nonce_endpoint="/nonce", jwks_endpoint="/jwks", verify_endpoint="/verify"
+    )
+    transport = StaticTransport(discovery.to_dict(), jwks)
+    monkeypatch.setattr(tokenauth.client, "TokenHTTPHelper", lambda: transport)
+    return tokenauth.TokenClient(logger=LOGGER)
+
+
+def verify(
+    token: str,
+    public_key: tokenauth.ECKey | collections.abc.Mapping[str, typing.Any],
+    address: str = CLIENT_ADDRESS,
+    /,
+    subject_validator: collections.abc.Callable[[str], bool] | None = None,
+) -> bool:
+    return asyncio.run(
+        tokenauth.TokenVerifier.verify_token(
+            token, ipaddress.ip_address(address), public_key, subject_validator=subject_validator
+        )
+    )
+
+
+def test_sign_verify_round_trip_bytes_and_mapping() -> None:
+    helper = tokenauth.JWTHelper(LOGGER)
+    assert json.loads(helper.verify(helper.sign(b'{"a": 1}'))) == {"a": 1}
+    assert json.loads(helper.verify(helper.sign({"b": "two"}))) == {"b": "two"}
+
+
+def test_verify_token_accepts_valid_token() -> None:
+    fixture = IssuerFixture()
+    token = fixture.token()
+    assert verify(token, fixture.signer.helper.public_key())
+    assert verify(token, fixture.jwks()[0])
+
+
+def test_verify_token_rejects_bad_tokens() -> None:
+    fixture = IssuerFixture()
+    public_key = fixture.signer.helper.public_key()
+    token = fixture.token()
+    assert not verify(tamper(token), public_key)
+    assert not verify("not-a-token", public_key)
+    assert not verify("a.b.c", public_key)
+    assert not verify(token, tokenauth.JWTHelper(LOGGER).public_key())
+    assert not verify(fixture.token(f"{CLIENT_ADDRESS}/32", -60), public_key)
+    assert not verify(token, public_key, "10.0.0.1")
+    assert not verify("\ud800.x.y", public_key)
+
+
+def test_verify_token_rejects_algorithm_substitution() -> None:
+    fixture = IssuerFixture()
+    public_key = fixture.signer.helper.public_key()
+    token = fixture.token()
+    assert not verify(forge(token, {"alg": "none", "typ": "JWT"}, None), public_key)
+    assert not verify(forge(token, {"alg": "HS256", "typ": "JWT"}, public_key.to_pem()), public_key)
+    assert not verify(forge(token, {"alg": "HS256", "typ": "JWT"}, public_key.to_pem()), fixture.jwks()[0])
+
+
+def test_verify_token_subject_validator() -> None:
+    fixture = IssuerFixture()
+    token = asyncio.run(
+        fixture.issuer.generate_access_token(
+            datetime.timedelta(hours=1), ipaddress.ip_network(f"{CLIENT_ADDRESS}/32"), subject="someone"
+        )
+    )
+    public_key = fixture.signer.helper.public_key()
+    assert verify(token, public_key, subject_validator=lambda sub: sub == "someone")
+    assert not verify(token, public_key, subject_validator=lambda sub: sub == "other")
+
+
+def test_jwks_route_serves_public_key_only() -> None:
+    jwks = IssuerFixture().jwks()
+    assert len(jwks) == 1
+    assert set(jwks[0]) == JWKS_FIELDS
+    assert (jwks[0]["alg"], jwks[0]["kty"], jwks[0]["crv"], jwks[0]["use"]) == ("ES256", "EC", "P-256", "sig")
+
+
+def test_jwks_route_serves_the_signing_key(tmp_path: pathlib.Path) -> None:
+    key = cryptography_ec.generate_private_key(cryptography_ec.SECP256R1())
+    keyfile = tmp_path / "signingkey.txt"
+    keyfile.write_bytes(
+        key.private_bytes(
+            crypto_serialization.Encoding.PEM,
+            crypto_serialization.PrivateFormat.PKCS8,
+            crypto_serialization.NoEncryption(),
+        )
+    )
+    loaded = tokenauth.TokenUtils.read_signing_key(keyfile)
+    assert loaded is not None
+    served = loaded.to_dict()
+    assert served == expected_jwk(key)
+
+
+def test_client_jwks_verify_issuer_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = IssuerFixture()
+    client = client_with_jwks(monkeypatch, fixture.jwks())
+    assert len(client.jwks) == 1
+    token = fixture.token()
+    assert json.loads(client.jwks[0].verify(token))["ipn"] == f"{CLIENT_ADDRESS}/32"
+    decoded = tokenauth.Token(token, client.jwks[0])
+    assert decoded.valid
+    assert decoded.ipn == ipaddress.ip_network(f"{CLIENT_ADDRESS}/32")
+
+
+def test_read_signing_key_pem(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    key = cryptography_ec.generate_private_key(cryptography_ec.SECP256R1())
+    keyfile = tmp_path / "signingkey.txt"
+    keyfile.write_bytes(
+        key.private_bytes(
+            crypto_serialization.Encoding.PEM,
+            crypto_serialization.PrivateFormat.TraditionalOpenSSL,
+            crypto_serialization.NoEncryption(),
+        )
+    )
+    loaded = tokenauth.TokenUtils.read_signing_key(keyfile)
+    assert loaded is not None
+    token = tokenauth.JWTHelper(LOGGER, key=loaded).sign(b'{"k": "v"}')
+    client = client_with_jwks(monkeypatch, [expected_jwk(key)])
+    assert json.loads(client.jwks[0].verify(token)) == {"k": "v"}
+    assert tokenauth.TokenUtils.read_signing_key(tmp_path / "missing.txt") is None
+
+
+def test_full_exchange_through_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = IssuerFixture()
+
+    def run_client(transport: BridgeTransport, /) -> tuple[tokenauth.Token | None, bool]:
+        monkeypatch.setattr(tokenauth.client, "TokenHTTPHelper", lambda: transport)
+        client = tokenauth.TokenClient(logger=LOGGER)
+        client.private_key = AgentLikeKey(fixture.client_key)
+        client.client_id = base64.urlsafe_b64encode(fixture.client_key.fingerprint.encode()).decode()
+        token = client.access_token
+        return token, token is not None and client.verify(token)
+
+    async def scenario() -> tuple[tokenauth.Token | None, bool]:
+        async with fixture.app.test_app() as test_app:
+            transport = BridgeTransport(test_app.test_client(), asyncio.get_running_loop())
+            return await asyncio.to_thread(run_client, transport)
+
+    token, verified = asyncio.run(scenario())
+    assert token is not None
+    assert token.valid
+    assert token.ipn == ipaddress.ip_network(f"{CLIENT_ADDRESS}/32")
+    assert verified

@@ -7,9 +7,7 @@ from tokenauth import Token, TokenClient
 if __name__ == "__main__":
     logger = logging.getLogger(__name__)
     logger.setLevel(logging.INFO)
-    for handler in logger.handlers:
-        if isinstance(handler, logging.StreamHandler):
-            logger.removeHandler(handler)
+    logger.handlers = [h for h in logger.handlers if not isinstance(h, logging.StreamHandler)]
     handler = colorlog.StreamHandler()
     handler.setFormatter(
         colorlog.ColoredFormatter("%(log_color)s[%(asctime)s] %(levelname)s in %(module)s: %(message)s")

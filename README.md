@@ -31,7 +31,7 @@ Example of a candidate approach for API keys. This approach:
 
 ```python
 tc = TokenClient(logger=logger)
-if tc.use('SHA256:<HASH>'):
+if tc.use("SHA256:<HASH>"):
     token = tc.access_token
 ```
 
@@ -65,8 +65,10 @@ if token.valid:
 ### Server:
 
 ```python
-if TokenVerifier.verify_token(token, client_ip, issuer_public_key):
+if await TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 ```
+
+`issuer_public_key` is an `ECKey` or the issuer's public JWK as a dict (one entry from `/jwks`).
 
 
 ## Discussion
@@ -103,5 +105,20 @@ if TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
 5. Issuer can produce a token outside of the client verification with:
     ```python
-    network_access_token = await issuer.generate_access_token(datetime.timedelta(days=7), ipaddress.ip_network("10.0.0.0/16"))
+    network_access_token = await issuer.generate_access_token(
+        datetime.timedelta(days=7), ipaddress.ip_network("10.0.0.0/16")
+    )
     ```
+
+
+## Development
+
+Tokens are ES256 (P-256) JWS, signed and verified with PyJWT. A stored issuer key (`signingkey.txt`, gitignored) is a PEM EC P-256 private key.
+
+```sh
+python3.14 -m venv --system-site-packages python3.14-env
+python3.14-env/bin/python -m pip install -e '.[dev]'
+make check
+```
+
+`make check` runs pytest, `ruff check`, `ruff format --check` and pyright (strict). Tests run the issuer in-process and never reach the network. `typings/` holds local stubs for the parts of paramiko in use.

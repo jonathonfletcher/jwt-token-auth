@@ -3,8 +3,8 @@ import contextlib
 import dataclasses
 import datetime
 import hmac
+import http
 import http.client
-import inspect
 import ipaddress
 import json
 import logging
@@ -14,29 +14,29 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import jose.backends
-import jose.backends.cryptography_backend
-import jose.constants
-import jose.jwe
-import jose.jwk
-import jose.jws
-import jose.utils
 import paramiko.agent
 import paramiko.message
 
-from .common import AccessClaims, JWTHelper, TokenAuthConfig, TokenPKCE
+from .common import AccessClaims, ECKey, JWTHelper, TokenAuthConfig, TokenPKCE, TokenSignatureError
 
-WELL_KNOWN_ENDPOINT: typing.Final = urllib.parse.urlparse(
-    "http://127.0.0.1:5055/.well-known/tokenauth.json"
-)
+WELL_KNOWN_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055/.well-known/tokenauth.json")
+
+
+class SSHSigningKey(typing.Protocol):
+    """What the client needs from an ssh key: paramiko's AgentKey fits."""
+
+    @property
+    def fingerprint(self) -> str: ...
+
+    def sign_ssh_data(self, data: bytes, /) -> bytes: ...
 
 
 class Token:
-
     access_token_str: str
+    jwk: JWTHelper
     claims: AccessClaims | None
 
-    def __init__(self, access_token_str: str, jwk: jose.backends.base.Key, /):
+    def __init__(self, access_token_str: str, jwk: JWTHelper, /) -> None:
         self.access_token_str = access_token_str
         self.jwk = jwk
         self.claims = AccessClaims.from_payload(self.jwk.verify(self.access_token_str))
@@ -58,31 +58,40 @@ class Token:
         if self.claims is None or not self.access_token_str:
             return False
 
-        now = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0)
+        now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0)
         return self.claims.issued_at <= now and self.claims.expires_at > now
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.access_token_str
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return self.__str__()
 
 
 @dataclasses.dataclass(frozen=True)
 class TokenHTTPResult:
-    status: http.HTTPStatus
-    data: bytes | None
+    status: int
+    data: object
+
+
+class TokenTransport(typing.Protocol):
+    def get(
+        self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None
+    ) -> TokenHTTPResult: ...
+
+    def post(
+        self, url: str | urllib.parse.ParseResult, data: dict[str, typing.Any], /
+    ) -> TokenHTTPResult: ...
 
 
 class TokenHTTPHelper:
-
     timeout_expiry: datetime.datetime
     timeout: float
     logger: logging.Logger
 
     def __init__(self, /, timeout: float = 120, logger: logging.Logger | None = None) -> None:
         self.logger = logger or logging.getLogger(__name__)
-        self.timeout_expiry = datetime.datetime.now(tz=datetime.timezone.utc) - datetime.timedelta(seconds=1)
+        self.timeout_expiry = datetime.datetime.now(tz=datetime.UTC) - datetime.timedelta(seconds=1)
         self.timeout = timeout
 
     def _request(
@@ -90,46 +99,45 @@ class TokenHTTPHelper:
         url: str | urllib.parse.ParseResult,
         method: str,
         headers: dict[str, str],
-        data: bytes | dict | None = None,
+        data: bytes | None = None,
     ) -> TokenHTTPResult:
         if isinstance(url, urllib.parse.ParseResult):
             url = url.geturl()
 
-        result_status = http.HTTPStatus.BAD_GATEWAY
-        result_data = None
+        result_status: int = http.HTTPStatus.BAD_GATEWAY
+        result_data: object = None
 
-        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        now = datetime.datetime.now(tz=datetime.UTC)
         if now > self.timeout_expiry:
             try:
                 req: typing.Final = urllib.request.Request(url, headers=headers, method=method, data=data)
                 with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                    if isinstance(res, http.client.HTTPResponse):
-                        if res.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]:
-                            content = b""
-                            if res.status in [http.HTTPStatus.OK]:
-                                content = bytes(res.read()).decode()
-                                content_type = res.getheader("Content-Type", "")
-                                if any(
-                                    [
-                                        content_type.find("application/json") >= 0,
-                                        content_type.find("text/plain") >= 0,
-                                    ]
-                                ):
-                                    with contextlib.suppress(json.decoder.JSONDecodeError):
-                                        content = json.loads(content)
-                            result_status = res.status
-                            result_data = content
+                    if isinstance(res, http.client.HTTPResponse) and res.status in [
+                        http.HTTPStatus.OK,
+                        http.HTTPStatus.NO_CONTENT,
+                    ]:
+                        content: object = ""
+                        if res.status in [http.HTTPStatus.OK]:
+                            text = res.read().decode()
+                            content = text
+                            content_type = res.getheader("Content-Type", "")
+                            if any(
+                                [
+                                    content_type.find("application/json") >= 0,
+                                    content_type.find("text/plain") >= 0,
+                                ]
+                            ):
+                                with contextlib.suppress(json.decoder.JSONDecodeError):
+                                    content = json.loads(text)
+                        result_status = res.status
+                        result_data = content
             except urllib.error.HTTPError as ex:
                 result_status = ex.code
                 if ex.code not in [http.HTTPStatus.NOT_FOUND]:
-                    self.logger.error(
-                        f"{self.__class__.__name__}.{inspect.currentframe().f_code.co_name}: {ex=}"
-                    )
+                    self.logger.error(f"{type(self).__name__}._request: {ex=}")
             except urllib.error.URLError:
                 result_status = http.HTTPStatus.REQUEST_TIMEOUT
                 self.timeout_expiry = now + datetime.timedelta(seconds=1)
-            # except Exception as ex:
-            #     self.logger.error(f"{self.__class__.__name__}.{inspect.currentframe().f_code.co_name}: {ex=}")
 
         return TokenHTTPResult(result_status, result_data)
 
@@ -139,18 +147,17 @@ class TokenHTTPHelper:
         headers = headers or {}
         return self._request(url, "GET", headers=headers)
 
-    def post(self, url: str | urllib.parse.ParseResult, data: dict, /) -> TokenHTTPResult:
+    def post(self, url: str | urllib.parse.ParseResult, data: dict[str, typing.Any], /) -> TokenHTTPResult:
         return self._request(
             url, "POST", {"Content-Type": "application/json"}, data=json.dumps(data).encode()
         )
 
 
 class TokenClient:
-
     logger: logging.Logger
-    client_id: str
-    transport: TokenHTTPHelper
-    private_key: paramiko.PKey
+    client_id: str | None
+    transport: TokenTransport
+    private_key: SSHSigningKey | None
     jwks: list[JWTHelper]
     token_endpoint: urllib.parse.ParseResult
     jwks_endpoint: urllib.parse.ParseResult
@@ -163,7 +170,7 @@ class TokenClient:
         /,
         logger: logging.Logger | None = None,
         discovery_url: urllib.parse.ParseResult = WELL_KNOWN_ENDPOINT,
-    ):
+    ) -> None:
         self.logger = logger or logging.getLogger(__name__)
 
         self.client_id = None
@@ -186,7 +193,6 @@ class TokenClient:
         return config
 
     def use(self, fingerprint: str, /) -> bool:
-
         self.private_key = None
         self.client_id = None
 
@@ -196,7 +202,7 @@ class TokenClient:
                 self.private_key = agent_key
                 break
 
-        if not self.private_key:
+        if self.private_key is None:
             return False
 
         self.client_id = base64.urlsafe_b64encode(self.private_key.fingerprint.encode()).decode()
@@ -204,33 +210,40 @@ class TokenClient:
         return True
 
     def _get_jwks(self, endpoint: urllib.parse.ParseResult, /) -> list[JWTHelper]:
-        jwks = None
         response = self.transport.get(endpoint)
-        if response.status in [http.HTTPStatus.OK]:
-            jwks = response.data
-            if isinstance(jwks, dict):
-                jwks = [JWTHelper(self.logger, key=jose.jwk.construct(jwks))]
-            elif isinstance(jwks, list):
-                jwks = list(map(lambda x: JWTHelper(self.logger, key=jose.jwk.construct(x)), jwks))
-        if jwks is None:
-            jwks = []
-        return jwks
+        if response.status not in [http.HTTPStatus.OK]:
+            return []
+        data: typing.Final = response.data
+        entries: typing.Final = list(typing.cast(list[object], data)) if isinstance(data, list) else [data]
+        helpers: list[JWTHelper] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                key = ECKey.from_jwk(typing.cast(dict[str, object], entry))
+            except (ValueError, TypeError) as ex:
+                self.logger.warning(f"{type(self).__name__}: skipping JWK: {ex}")
+                continue
+            helpers.append(JWTHelper(self.logger, key=key))
+        return helpers
+
+    def _verifying_helper(self, token: str, /) -> tuple[JWTHelper, bytes] | None:
+        """The first issuer key that verifies the token, and the verified payload."""
+        for helper in self.jwks:
+            try:
+                return helper, helper.verify(token)
+            except TokenSignatureError:
+                continue
+        return None
 
     def _get_decoded_token(self, access_token: str, /) -> Token | None:
-        for jwk in self.jwks:
-            try:
-                decoded_token = jwk.verify(access_token)
-                break
-            except jose.JWSError:
-                decoded_token = None
-
-        if not all([decoded_token, jwk]):
+        verified = self._verifying_helper(access_token)
+        if verified is None:
             return None
+        return Token(access_token, verified[0])
 
-        return Token(access_token, jwk)
-
-    def _get_access_token(self, /):
-        if not self.private_key:
+    def _get_access_token(self, /) -> str | None:
+        if self.private_key is None:
             return None
 
         pkce: typing.Final = TokenPKCE()
@@ -246,35 +259,34 @@ class TokenClient:
         nonce_response = self.transport.get(
             self.token_endpoint._replace(query=urllib.parse.urlencode(nonce_request_query))
         )
-
-        nonce_token = None
-        if nonce_response.status in [http.HTTPStatus.OK]:
-            nonce_token = nonce_response.data
-
-        for jwk in self.jwks:
-            try:
-                decoded_nonce_token = jwk.verify(nonce_token)
-                break
-            except jose.JWSError:
-                decoded_nonce_token = None
-
-        if isinstance(decoded_nonce_token, bytes) or isinstance(decoded_nonce_token, str):
-            decoded_nonce_token = json.loads(decoded_nonce_token)
-
-        if not all([jwk, decoded_nonce_token]):
+        if nonce_response.status not in [http.HTTPStatus.OK] or not isinstance(nonce_response.data, str):
             return None
 
-        if not hmac.compare_digest(client_state, decoded_nonce_token.get("state") or ""):
+        verified = self._verifying_helper(nonce_response.data)
+        if verified is None:
+            return None
+        helper, nonce_payload = verified
+
+        try:
+            decoded_nonce_token: object = json.loads(nonce_payload)
+        except ValueError:
+            return None
+        if not isinstance(decoded_nonce_token, dict):
+            return None
+        nonce_claims = typing.cast(dict[str, object], decoded_nonce_token)
+
+        state = nonce_claims.get("state")
+        if not isinstance(state, str) or not hmac.compare_digest(client_state, state):
             return None
 
-        nonce = decoded_nonce_token.get("nonce")
-        if isinstance(nonce, str):
-            nonce = nonce.encode()
+        nonce_value = nonce_claims.get("nonce")
+        if not isinstance(nonce_value, str):
+            return None
 
         # Add the pem of the public key from the server to the nonce,
         # so the server can verify the signature against the nonce
         # it send with the server's public key appended (avoid potential mitm)
-        nonce = nonce + jwk.public_key().to_pem()
+        nonce = nonce_value.encode() + helper.public_key().to_pem()
 
         nonce_ssh_msg = paramiko.message.Message(self.private_key.sign_ssh_data(nonce))
         signature = nonce_ssh_msg.asbytes()
@@ -288,7 +300,7 @@ class TokenClient:
         }
 
         post_response = self.transport.post(self.token_endpoint, nonce_post_body)
-        if post_response.status in [http.HTTPStatus.OK]:
+        if post_response.status in [http.HTTPStatus.OK] and isinstance(post_response.data, str):
             return post_response.data
         return None
 
@@ -302,15 +314,14 @@ class TokenClient:
 
     @property
     def fingerprint(self) -> str | None:
-        if self.private_key:
+        if self.private_key is not None:
             return self.private_key.fingerprint
         return None
 
     @property
     def access_token(self) -> Token | None:
-        if self._access_token:
-            if not self._access_token.valid:
-                self._access_token = None
+        if self._access_token and not self._access_token.valid:
+            self._access_token = None
         if self._access_token is None:
             access_token_str = self._get_access_token()
             if access_token_str:

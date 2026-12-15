@@ -1,4 +1,5 @@
 import asyncio
+import collections.abc
 import datetime
 import ipaddress
 import logging
@@ -15,14 +16,19 @@ import quart
 
 from tokenauth import AsyncJWTHelper, TokenIssuer, TokenIssuerKeyStore, TokenUtils
 
+# hypercorn's serve() has partly unknown parameter types, and reading the attribute directly is
+# flagged under strict; fetch it untyped from the module dict and cast it to the one call made here.
+serve: typing.Final = typing.cast(
+    collections.abc.Callable[[quart.Quart, hypercorn.config.Config], collections.abc.Awaitable[None]],
+    vars(hypercorn.asyncio)["serve"],
+)
+
 BASEDIR: typing.Final = os.path.dirname(os.path.realpath(__file__))
 
 app: typing.Final = quart.Quart(__name__)
 
 app.logger.setLevel(logging.INFO)
-for handler in app.logger.handlers:
-    if isinstance(handler, logging.StreamHandler):
-        app.logger.removeHandler(handler)
+app.logger.handlers = [h for h in app.logger.handlers if not isinstance(h, logging.StreamHandler)]
 handler = colorlog.StreamHandler()
 handler.setFormatter(
     colorlog.ColoredFormatter("%(log_color)s[%(asctime)s] %(levelname)s in %(module)s: %(message)s")
@@ -62,20 +68,20 @@ async def _after_serving() -> None:
 
 
 if __name__ == "__main__":
-
     network_access_token = asyncio.run(
         issuer.generate_access_token(datetime.timedelta(days=7), ipaddress.ip_network("192.168.0.0/24"))
     )
     print(f"{network_access_token=}")
 
     with open(os.path.join(BASEDIR, "clientkeys.txt")) as ifp:
-        for ifpline in ifp.readlines():
+        for ifpline in ifp:
             pubkey_type, pubkey_data = str(ifpline.strip()).split()[:2]
-            keystore.add(" ".join([pubkey_type, pubkey_data]))
+            keystore.add(f"{pubkey_type} {pubkey_data}")
 
-    app_debug: typing.Final = app.config.get("DEBUG", False)
-    app_port = app.config.get("PORT", 5055)
-    app_host: typing.Final = app.config.get("HOST", "127.0.0.1")
+    settings: typing.Final = typing.cast(collections.abc.Mapping[str, object], app.config)
+    app_debug: typing.Final = bool(settings.get("DEBUG", False))
+    app_port = int(str(settings.get("PORT", 5055)))
+    app_host: typing.Final = str(settings.get("HOST", "127.0.0.1"))
 
     if app_debug:
         app.run(host=app_host, port=app_port, debug=app_debug)
@@ -93,9 +99,9 @@ if __name__ == "__main__":
         config.bind = [f"{host}:{app_port}" for host in app_bind_hosts]
         config.accesslog = "-"
 
-        async def async_main():
+        async def async_main() -> None:
 
-            trusted_proxy_hops: typing.Final = app.config.get("TRUSTED_PROXY_HOPS", 0)
+            trusted_proxy_hops: typing.Final = int(str(settings.get("TRUSTED_PROXY_HOPS", 0)))
             if trusted_proxy_hops > 0:
                 app.asgi_app = hypercorn.middleware.ProxyFixMiddleware(
                     app.asgi_app, mode="legacy", trusted_hops=trusted_proxy_hops
@@ -105,6 +111,6 @@ if __name__ == "__main__":
                     "TRUSTED_PROXY_HOPS=0: ignoring X-Forwarded-For, using peer address for token IP scope"
                 )
 
-            await hypercorn.asyncio.serve(app, config)
+            await serve(app, config)
 
         asyncio.run(async_main())

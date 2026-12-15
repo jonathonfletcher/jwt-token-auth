@@ -13,64 +13,149 @@ import secrets
 import typing
 
 import cryptography.hazmat.primitives.asymmetric.ec as cryptography_ec
-import ecdsa
-import jose.backends
-import jose.backends.cryptography_backend
-import jose.constants
-import jose.jws
+import cryptography.hazmat.primitives.serialization as crypto_serialization
+import jwt
+import jwt.algorithms
+import jwt.api_jws
+
+
+class TokenSignatureError(Exception):
+    """A token could not be signed or failed verification."""
+
+
+class JWSCodec(typing.Protocol):
+    """The part of PyJWT's PyJWS used here, typed for ES256 keys (PyJWS.decode has an untyped **kwargs)."""
+
+    def encode(
+        self, payload: bytes, key: cryptography_ec.EllipticCurvePrivateKey, algorithm: str | None = None
+    ) -> str: ...
+
+    def decode(
+        self,
+        jwt: str | bytes,
+        key: cryptography_ec.EllipticCurvePublicKey,
+        algorithms: collections.abc.Sequence[str] | None = None,
+    ) -> bytes: ...
+
+
+JWS: typing.Final = typing.cast(JWSCodec, jwt.api_jws.PyJWS())
+
+
+class ECKey:
+    """An ES256 (P-256) key: private for the issuer, public for verifiers."""
+
+    ALGORITHM: typing.Final = "ES256"
+
+    _key: cryptography_ec.EllipticCurvePrivateKey | cryptography_ec.EllipticCurvePublicKey
+
+    def __init__(
+        self, key: cryptography_ec.EllipticCurvePrivateKey | cryptography_ec.EllipticCurvePublicKey, /
+    ) -> None:
+        if not isinstance(key.curve, cryptography_ec.SECP256R1):
+            raise TypeError(f"{self.ALGORITHM} needs a P-256 key, not {key.curve.name}")
+        self._key = key
+
+    @classmethod
+    def generate(cls) -> typing.Self:
+        return cls(cryptography_ec.generate_private_key(cryptography_ec.SECP256R1()))
+
+    @classmethod
+    def from_pem(cls, data: bytes, /) -> typing.Self:
+        key: typing.Final = crypto_serialization.load_pem_private_key(data, password=None)
+        if not isinstance(key, cryptography_ec.EllipticCurvePrivateKey):
+            raise TypeError("signing key is not an EC private key")
+        return cls(key)
+
+    @classmethod
+    def from_jwk(cls, data: collections.abc.Mapping[str, typing.Any], /) -> typing.Self:
+        try:
+            key: typing.Final = jwt.PyJWK(dict(data), cls.ALGORITHM).key
+        except jwt.PyJWTError as ex:
+            raise ValueError(f"unusable JWK: {type(ex).__name__}") from ex
+        if not isinstance(key, cryptography_ec.EllipticCurvePublicKey):
+            raise TypeError("JWK is not an EC public key")
+        return cls(key)
+
+    def is_public(self) -> bool:
+        return isinstance(self._key, cryptography_ec.EllipticCurvePublicKey)
+
+    def public_key(self) -> typing.Self:
+        if isinstance(self._key, cryptography_ec.EllipticCurvePrivateKey):
+            return type(self)(self._key.public_key())
+        return self
+
+    def _public(self) -> cryptography_ec.EllipticCurvePublicKey:
+        if isinstance(self._key, cryptography_ec.EllipticCurvePrivateKey):
+            return self._key.public_key()
+        return self._key
+
+    def to_pem(self) -> bytes:
+        """The public key as SubjectPublicKeyInfo PEM: the bytes both sides bind into the nonce."""
+        return self._public().public_bytes(
+            crypto_serialization.Encoding.PEM, crypto_serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        """The public JWK. "alg" is kept so older python-jose clients can still construct the key."""
+        jwk: typing.Final = jwt.algorithms.ECAlgorithm.to_jwk(self._public(), as_dict=True)
+        return {"alg": self.ALGORITHM} | {name: str(value) for name, value in jwk.items()}
+
+    def sign(self, payload: bytes, /) -> str:
+        if not isinstance(self._key, cryptography_ec.EllipticCurvePrivateKey):
+            raise TokenSignatureError("no private key")
+        return JWS.encode(payload, self._key, algorithm=self.ALGORITHM)
+
+    def verify(self, token: str, /) -> bytes:
+        try:
+            return JWS.decode(token, self._public(), algorithms=[self.ALGORITHM])
+        except (jwt.PyJWTError, UnicodeError) as ex:
+            # UnicodeError: PyJWS encodes the token to UTF-8 before parsing (a lone surrogate fails there)
+            raise TokenSignatureError(type(ex).__name__) from ex
 
 
 class JWTHelper:
-
     logger: logging.Logger
-    _private_key: jose.backends.base.Key | None = None
-    _public_key: jose.backends.base.Key | None = None
+    _private_key: ECKey | None = None
+    _public_key: ECKey
 
-    def _generate_key(self) -> jose.backends.base.Key:
-        tkey = cryptography_ec.generate_private_key(cryptography_ec.SECP256R1())
-        return jose.backends.cryptography_backend.CryptographyECKey(tkey, jose.constants.ALGORITHMS.ES256)
-
-    def __init__(self, logger: logging.Logger, /, key: jose.backends.base.Key | None = None) -> None:
-        self.logger: typing.Final = logger
-        key = key or self._generate_key()
+    def __init__(self, logger: logging.Logger, /, key: ECKey | None = None) -> None:
+        self.logger = logger
+        key = key or ECKey.generate()
         if not key.is_public():
             self._private_key = key
         self._public_key = key.public_key()
 
-    def public_key(self) -> jose.backends.base.Key:
+    def public_key(self) -> ECKey:
         return self._public_key
 
-    def sign(self, claims: bytes | typing.Mapping[str, typing.Any], /) -> str:
-        if not self._private_key:
-            raise jose.JWSError("no private key")
-        else:
-            private_key: typing.Final = self._private_key.to_dict()
-            return jose.jws.sign(claims, private_key, algorithm=private_key["alg"])
+    def sign(self, claims: bytes | collections.abc.Mapping[str, typing.Any], /) -> str:
+        if self._private_key is None:
+            raise TokenSignatureError("no private key")
+        if not isinstance(claims, bytes):
+            claims = json.dumps(claims, separators=(",", ":")).encode()
+        return self._private_key.sign(claims)
 
-    def verify(self, token: str, /) -> bytes | typing.Mapping[str, typing.Any]:
-        public_key: typing.Final = self._public_key.to_dict()
-        return jose.jws.verify(token, public_key, public_key["alg"], verify=True)
+    def verify(self, token: str, /) -> bytes:
+        return self._public_key.verify(token)
 
 
 class AsyncJWTHelper:
-
     helper: JWTHelper
 
-    def __init__(self, logger: logging.Logger, /, key: jose.backends.base.Key | None = None) -> None:
+    def __init__(self, logger: logging.Logger, /, key: ECKey | None = None) -> None:
         self.helper = JWTHelper(logger, key=key)
 
-    async def public_key(self) -> jose.backends.base.Key:
+    async def public_key(self) -> ECKey:
         return self.helper.public_key()
 
-    async def sign(self, claims: bytes | typing.Mapping[str, typing.Any], /) -> str:
+    async def sign(self, claims: bytes | collections.abc.Mapping[str, typing.Any], /) -> str:
         return await asyncio.to_thread(self.helper.sign, claims)
 
-    async def verify(self, token: str, /) -> bytes | typing.Mapping[str, typing.Any]:
+    async def verify(self, token: str, /) -> bytes:
         return await asyncio.to_thread(self.helper.verify, token)
 
 
 class TokenPKCE:
-
     challenge: str | None
     verifier: str
     method: str = "S256"
@@ -91,21 +176,16 @@ class TokenPKCE:
 
 
 class TokenUtils:
-
     @staticmethod
-    def read_signing_key(filename: os.PathLike) -> jose.backends.base.Key | None:
+    def read_signing_key(filename: os.PathLike[str] | str, /) -> ECKey | None:
         if os.path.exists(filename):
-            with open(filename) as ifp:
-                tkey = ecdsa.SigningKey.from_pem(ifp.read())
-                return jose.backends.cryptography_backend.CryptographyECKey(
-                    tkey, jose.constants.ALGORITHMS.ES256
-                )
+            with open(filename, "rb") as ifp:
+                return ECKey.from_pem(ifp.read())
         return None
 
 
 @dataclasses.dataclass(frozen=True)
 class AccessClaims:
-
     iat: int
     exp: int
     ipn: str
@@ -120,7 +200,7 @@ class AccessClaims:
         /,
         subject: str | None = None,
     ) -> typing.Self:
-        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        now = datetime.datetime.now(tz=datetime.UTC)
         return cls(
             iat=int(now.timestamp()),
             exp=int((now + duration).timestamp()),
@@ -153,16 +233,16 @@ class AccessClaims:
                 ses=str(payload["ses"]),
                 sub=payload.get("sub"),
             )
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             return None
 
     @property
     def issued_at(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.iat, datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(self.iat, datetime.UTC)
 
     @property
     def expires_at(self) -> datetime.datetime:
-        return datetime.datetime.fromtimestamp(self.exp, datetime.timezone.utc)
+        return datetime.datetime.fromtimestamp(self.exp, datetime.UTC)
 
     @property
     def network(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
@@ -184,32 +264,32 @@ class TokenAuthConfig:
         return dataclasses.asdict(self)
 
     @classmethod
-    def from_dict(cls, data: typing.Any, /) -> typing.Self | None:
+    def from_dict(cls, data: object, /) -> typing.Self | None:
         if not isinstance(data, dict):
             return None
+        fields: typing.Final = typing.cast(dict[str, object], data)
         try:
-            return cls(**{field.name: str(data[field.name]) for field in dataclasses.fields(cls)})
-        except (KeyError, TypeError):
+            return cls(**{field.name: str(fields[field.name]) for field in dataclasses.fields(cls)})
+        except KeyError, TypeError:
             return None
 
 
 class TokenVerifier:
-
     @staticmethod
     async def verify_token(
         access_token: str,
         client_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-        public_key: jose.backends.base.Key | dict,
+        public_key: ECKey | collections.abc.Mapping[str, typing.Any],
         /,
         subject_validator: collections.abc.Callable[[str], bool] | None = None,
     ) -> bool:
 
-        if isinstance(public_key, jose.backends.base.Key):
-            public_key = public_key.to_dict()
+        if not isinstance(public_key, ECKey):
+            public_key = ECKey.from_jwk(public_key)
 
         try:
-            decoded_access_token = jose.jws.verify(access_token, public_key, public_key["alg"])
-        except jose.JWSError:
+            decoded_access_token = public_key.verify(access_token)
+        except TokenSignatureError:
             return False
 
         claims = AccessClaims.from_payload(decoded_access_token)
@@ -219,7 +299,7 @@ class TokenVerifier:
         if subject_validator is not None and claims.sub is not None and not subject_validator(claims.sub):
             return False
 
-        now = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).timestamp()
+        now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0).timestamp()
         if claims.iat > now:
             return False
         if claims.exp <= now:

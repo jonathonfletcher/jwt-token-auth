@@ -3,15 +3,14 @@ import collections
 import contextlib
 import dataclasses
 import datetime
-import http.client
+import http
 import ipaddress
 import json
 import logging
 import secrets
 import typing
 
-import paramiko.agent
-import paramiko.message
+import paramiko
 import quart
 
 from .common import AccessClaims, AsyncJWTHelper, TokenAuthConfig, TokenPKCE, TokenVerifier
@@ -27,7 +26,6 @@ class TokenIssuerItem:
 
 @dataclasses.dataclass(frozen=True)
 class TokenRequest:
-
     grant_type: str
     client_id: str
     state: str
@@ -35,57 +33,60 @@ class TokenRequest:
     code_verifier: str
 
     @classmethod
-    def from_request(cls, data: typing.Any, /) -> typing.Self | None:
+    def from_request(cls, data: object, /) -> typing.Self | None:
         if not isinstance(data, dict):
             return None
-        if data.keys() != {field.name for field in dataclasses.fields(cls)}:
+        fields: typing.Final = typing.cast(dict[str, object], data)
+        if fields.keys() != {field.name for field in dataclasses.fields(cls)}:
             return None
-        if not all(isinstance(value, str) and value for value in data.values()):
-            return None
-        return cls(**data)
+        values: dict[str, str] = {}
+        for name, value in fields.items():
+            if not isinstance(value, str) or not value:
+                return None
+            values[name] = value
+        return cls(**values)
 
 
 # https://docs.python.org/3/library/collections.html#collections.OrderedDict
 class TokenIssuerDict:
+    cache: collections.OrderedDict[str, TokenIssuerItem]
+    maxsize: int
 
-    cache: collections.OrderedDict
-
-    def __init__(self, maxsize=1024):
+    def __init__(self, maxsize: int = 1024) -> None:
         self.cache = collections.OrderedDict()
         self.maxsize = maxsize
 
-    def __setitem__(self, key, value):
+    def __setitem__(self, key: str, value: TokenIssuerItem, /) -> None:
         self.cache[key] = value
         self.cache.move_to_end(key)
         if len(self.cache) > self.maxsize:
             self.cache.popitem(last=False)
 
-    def __getitem__(self, key) -> TokenIssuerItem:
+    def __getitem__(self, key: str, /) -> TokenIssuerItem:
         return self.cache[key]
 
-    def __delitem__(self, key):
+    def __delitem__(self, key: str, /) -> None:
         del self.cache[key]
 
-    def clear(self):
+    def clear(self) -> None:
         self.cache.clear()
 
-    def get(self, key, default=None) -> TokenIssuerItem | None:
+    def get(self, key: str, default: TokenIssuerItem | None = None, /) -> TokenIssuerItem | None:
         return self.cache.get(key, default)
 
 
 class TokenIssuerKeyStore:
-
     keys: dict[str, paramiko.PKey]
 
-    def __init__(self):
-        self.keys = dict()
+    def __init__(self) -> None:
+        self.keys = {}
 
-    def add(self, key: str, /):
+    def add(self, key: str, /) -> None:
         key_type, key_base64 = key.split()[:2]
         public_key = paramiko.PKey.from_type_string(key_type, base64.b64decode(key_base64))
         self.keys[public_key.fingerprint] = public_key
 
-    def get(self, fingerprint: str, /) -> paramiko.PKey:
+    def get(self, fingerprint: str, /) -> paramiko.PKey | None:
         return self.keys.get(fingerprint)
 
     def clear(self) -> None:
@@ -93,7 +94,6 @@ class TokenIssuerKeyStore:
 
 
 class TokenIssuer:
-
     app: quart.Quart
     signer: AsyncJWTHelper
     keystore: TokenIssuerKeyStore
@@ -152,21 +152,22 @@ class TokenIssuer:
 
     async def route_nonce_get(self) -> quart.ResponseReturnValue:
 
-        query_required_keys = {"client_id", "state", "code_challenge"}
-        for key in query_required_keys:
-            if not quart.request.args.get(key):
-                quart.abort(http.HTTPStatus.BAD_REQUEST)
+        client_id: typing.Final = quart.request.args.get("client_id")
+        state: typing.Final = quart.request.args.get("state")
+        code_challenge: typing.Final = quart.request.args.get("code_challenge")
+        if not client_id or not state or not code_challenge:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         nonce_claim: typing.Final = {
-            "client_id": quart.request.args.get("client_id"),
+            "client_id": client_id,
             "nonce": secrets.token_urlsafe(16),
-            "state": quart.request.args.get("state"),
+            "state": state,
         }
 
-        self.cacher[nonce_claim["state"]] = TokenIssuerItem(
-            client_id=nonce_claim["client_id"],
-            state=nonce_claim["state"],
-            pkce_code_challenge=quart.request.args.get("code_challenge", ""),
+        self.cacher[state] = TokenIssuerItem(
+            client_id=client_id,
+            state=state,
+            pkce_code_challenge=code_challenge,
             nonce=nonce_claim["nonce"],
         )
 
@@ -181,7 +182,7 @@ class TokenIssuer:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         try:
-            data = await quart.request.get_json()
+            data: object = await quart.request.get_json()
         except json.JSONDecodeError:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
@@ -224,9 +225,13 @@ class TokenIssuer:
         if not remote_public_key.verify_ssh_sig(nonce, signature_msg):
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
+        remote_addr: typing.Final = quart.request.remote_addr
+        if not remote_addr:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
+
         return await self.generate_access_token(
             datetime.timedelta(hours=12),
-            ipaddress.ip_network(quart.request.remote_addr),
+            ipaddress.ip_network(remote_addr),
             subject=remote_client_id,
         )
 
@@ -248,13 +253,17 @@ class TokenIssuer:
         if not authorization_header:
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
-        access_token = authorization_header.split()[-1]
+        access_token = authorization_header.split()[-1] if authorization_header.split() else ""
         if not access_token:
+            quart.abort(http.HTTPStatus.UNAUTHORIZED)
+
+        remote_addr: typing.Final = quart.request.remote_addr
+        if not remote_addr:
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
         if not await TokenVerifier.verify_token(
             access_token,
-            ipaddress.ip_address(quart.request.remote_addr),
+            ipaddress.ip_address(remote_addr),
             await self.signer.public_key(),
             subject_validator=lambda sub: self.keystore.get(sub) is not None,
         ):

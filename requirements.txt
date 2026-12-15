@@ -1,7 +1,6 @@
 colorlog
 cryptography
-ecdsa
 hypercorn
 paramiko
-python-jose
+PyJWT[crypto]
 quart

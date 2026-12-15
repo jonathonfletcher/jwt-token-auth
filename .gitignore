@@ -3,3 +3,12 @@
 __pycache__
 venv
 signingkey.txt
+python3.14-env/
+.env
+.env.*
+*.env
+secrets/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
