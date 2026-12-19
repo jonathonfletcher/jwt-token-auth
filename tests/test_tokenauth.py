@@ -303,13 +303,14 @@ def test_read_signing_key_pem(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib
     assert tokenauth.TokenUtils.read_signing_key(tmp_path / "missing.txt") is None
 
 
-def test_full_exchange_through_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("as_agent", [True, False], ids=["agent-key-bytes", "pkey-message"])
+def test_full_exchange_through_issuer(monkeypatch: pytest.MonkeyPatch, as_agent: bool) -> None:
     fixture = IssuerFixture()
 
     def run_client(transport: BridgeTransport, /) -> tuple[tokenauth.Token | None, bool]:
         monkeypatch.setattr(tokenauth.client, "TokenHTTPHelper", lambda: transport)
         client = tokenauth.TokenClient(logger=LOGGER)
-        client.private_key = AgentLikeKey(fixture.client_key)
+        client.private_key = AgentLikeKey(fixture.client_key) if as_agent else fixture.client_key
         client.client_id = base64.urlsafe_b64encode(fixture.client_key.fingerprint.encode()).decode()
         token = client.access_token
         return token, token is not None and client.verify(token)

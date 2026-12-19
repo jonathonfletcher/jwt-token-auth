@@ -121,4 +121,4 @@ python3.14-env/bin/python -m pip install -e '.[dev]'
 make check
 ```
 
-`make check` runs pytest, `ruff check`, `ruff format --check` and pyright (strict). Tests run the issuer in-process and never reach the network. `typings/` holds local stubs for the parts of paramiko in use.
+`make check` runs pytest, `ruff check`, `ruff format --check` and pyright (strict). Tests run the issuer in-process and never reach the network.

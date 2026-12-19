@@ -23,12 +23,14 @@ WELL_KNOWN_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055
 
 
 class SSHSigningKey(typing.Protocol):
-    """What the client needs from an ssh key: paramiko's AgentKey fits."""
+    """What the client needs from an ssh key: paramiko's AgentKey or an in-memory PKey.
+
+    An AgentKey returns the signature as bytes, a PKey as a Message (typeshed types both as Message)."""
 
     @property
     def fingerprint(self) -> str: ...
 
-    def sign_ssh_data(self, data: bytes, /) -> bytes: ...
+    def sign_ssh_data(self, data: bytes, /) -> bytes | paramiko.message.Message: ...
 
 
 class Token:
@@ -288,8 +290,9 @@ class TokenClient:
         # it send with the server's public key appended (avoid potential mitm)
         nonce = nonce_value.encode() + helper.public_key().to_pem()
 
-        nonce_ssh_msg = paramiko.message.Message(self.private_key.sign_ssh_data(nonce))
-        signature = nonce_ssh_msg.asbytes()
+        signature = self.private_key.sign_ssh_data(nonce)
+        if isinstance(signature, paramiko.message.Message):
+            signature = signature.asbytes()
 
         nonce_post_body: typing.Final = {
             "grant_type": "authorization_code",
