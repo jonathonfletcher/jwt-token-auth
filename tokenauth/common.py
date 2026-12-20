@@ -18,6 +18,10 @@ import jwt
 import jwt.algorithms
 import jwt.api_jws
 
+# How far a token's iat may be ahead of the local clock (clock skew between issuer and verifier).
+# exp gets no leeway.
+IAT_LEEWAY: typing.Final = datetime.timedelta(seconds=30)
+
 
 class TokenSignatureError(Exception):
     """A token could not be signed or failed verification."""
@@ -225,13 +229,18 @@ class AccessClaims:
                 return None
         if not isinstance(payload, dict):
             return None
+        subject: typing.Final = payload.get("sub")
+        if subject is not None and not isinstance(subject, str):
+            return None
         try:
+            network: typing.Final = str(payload["ipn"])
+            ipaddress.ip_network(network)  # must parse, so the network property cannot raise
             return cls(
                 iat=int(payload["iat"]),
                 exp=int(payload["exp"]),
-                ipn=str(payload["ipn"]),
+                ipn=network,
                 ses=str(payload["ses"]),
-                sub=payload.get("sub"),
+                sub=subject,
             )
         except KeyError, TypeError, ValueError:
             return None
@@ -282,10 +291,14 @@ class TokenVerifier:
         public_key: ECKey | collections.abc.Mapping[str, typing.Any],
         /,
         subject_validator: collections.abc.Callable[[str], bool] | None = None,
+        iat_leeway: datetime.timedelta = IAT_LEEWAY,
     ) -> bool:
 
         if not isinstance(public_key, ECKey):
-            public_key = ECKey.from_jwk(public_key)
+            try:
+                public_key = ECKey.from_jwk(public_key)
+            except ValueError, TypeError:
+                return False
 
         try:
             decoded_access_token = public_key.verify(access_token)
@@ -300,14 +313,9 @@ class TokenVerifier:
             return False
 
         now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0).timestamp()
-        if claims.iat > now:
+        if claims.iat > now + iat_leeway.total_seconds():
             return False
         if claims.exp <= now:
             return False
 
-        try:
-            token_ip_network = claims.network
-        except ValueError:
-            return False
-
-        return client_ip in token_ip_network
+        return client_ip in claims.network

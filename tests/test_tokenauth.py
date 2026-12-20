@@ -456,6 +456,36 @@ def test_issuer_rejects_post_client_id_mismatch() -> None:
 
 
 @pytest.mark.parametrize(
+    "jwk",
+    [
+        {},
+        {"kty": "EC"},
+        {"kty": "EC", "crv": "P-256", "x": "AA", "y": "AA"},
+        {"kty": "oct", "k": "c2VjcmV0"},
+    ],
+    ids=["empty", "kty-only", "bad-point", "symmetric"],
+)
+def test_verify_token_bad_jwk_is_false(jwk: dict[str, str]) -> None:
+    assert not verify(IssuerFixture().token(), jwk)
+
+
+def test_verify_token_rejects_non_string_subject() -> None:
+    fixture = IssuerFixture()
+    now = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    token = fixture.signer.helper.sign(
+        {"iat": now - 10, "exp": now + 3600, "ipn": f"{CLIENT_ADDRESS}/32", "ses": "s", "sub": 5}
+    )
+    seen: list[object] = []
+
+    def validator(sub: str) -> bool:
+        seen.append(sub)
+        return True
+
+    assert not verify(token, fixture.signer.helper.public_key(), subject_validator=validator)
+    assert seen == []
+
+
+@pytest.mark.parametrize(
     "error",
     [
         TimeoutError("timed out"),
@@ -615,6 +645,32 @@ def test_token_repr_hides_the_token() -> None:
     assert raw not in repr(token)
     assert raw.split(".")[2] not in repr(token)
     assert repr(token).startswith("Token(exp=") and "valid=True" in repr(token)
+
+
+@pytest.mark.parametrize(
+    ("ahead", "accepted"), [(10, True), (60, False)], ids=["inside-leeway", "beyond-leeway"]
+)
+def test_iat_leeway_for_clock_skew(ahead: int, accepted: bool) -> None:
+    # a token issued by a clock that is `ahead` seconds in front of ours
+    fixture = IssuerFixture()
+    now = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    raw = fixture.signer.helper.sign(
+        {"iat": now + ahead, "exp": now + ahead + 3600, "ipn": f"{CLIENT_ADDRESS}/32", "ses": "s"}
+    )
+    assert verify(raw, fixture.signer.helper.public_key()) is accepted
+    assert tokenauth.Token(raw, fixture.signer.helper).valid is accepted
+
+
+@pytest.mark.parametrize("ipn", ["not-a-network", "10.0.0.1/8", "", "999.0.0.0/8"])
+def test_malformed_ipn_is_rejected(ipn: str) -> None:
+    fixture = IssuerFixture()
+    now = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    raw = fixture.signer.helper.sign({"iat": now, "exp": now + 3600, "ipn": ipn, "ses": "s"})
+    token = tokenauth.Token(raw, fixture.signer.helper)
+    assert token.claims is None
+    assert token.ipn is None
+    assert repr(token).startswith("Token(") and "valid=False" in repr(token)
+    assert not verify(raw, fixture.signer.helper.public_key())
 
 
 def test_nonce_is_256_bits() -> None:

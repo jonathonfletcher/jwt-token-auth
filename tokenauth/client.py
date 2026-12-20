@@ -17,7 +17,15 @@ import urllib.request
 import paramiko.agent
 import paramiko.message
 
-from .common import AccessClaims, ECKey, JWTHelper, TokenAuthConfig, TokenPKCE, TokenSignatureError
+from .common import (
+    IAT_LEEWAY,
+    AccessClaims,
+    ECKey,
+    JWTHelper,
+    TokenAuthConfig,
+    TokenPKCE,
+    TokenSignatureError,
+)
 
 WELL_KNOWN_ENDPOINT: typing.Final = urllib.parse.urlparse("http://127.0.0.1:5055/.well-known/tokenauth.json")
 
@@ -60,12 +68,12 @@ class Token:
         return self.valid_for(datetime.timedelta(0))
 
     def valid_for(self, margin: datetime.timedelta, /) -> bool:
-        """Valid now and still valid after margin."""
+        """Valid now and still valid after margin (iat may be up to IAT_LEEWAY ahead of the local clock)."""
         if self.claims is None or not self.access_token_str:
             return False
 
         now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0)
-        return self.claims.issued_at <= now and self.claims.expires_at > now + margin
+        return self.claims.issued_at <= now + IAT_LEEWAY and self.claims.expires_at > now + margin
 
     def __str__(self) -> str:
         """The raw token, for the Authorization header."""
