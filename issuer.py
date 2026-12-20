@@ -37,7 +37,7 @@ app.logger.addHandler(handler)
 app.config.from_mapping(
     {
         "DEBUG": False,
-        "PORT": 5555,
+        "PORT": 5055,
         "MAX_CONTENT_LENGTH": 8 * 1024,
         "BODY_TIMEOUT": 15,
         "RESPONSE_TIMEOUT": 15,

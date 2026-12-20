@@ -37,6 +37,8 @@ if tc.use("SHA256:<HASH>"):
 
 `tc.close()` forgets the key and closes its ssh-agent connection (the next `use()` does too). `TokenClient(transport=...)` takes any `TokenTransport` in place of the default urllib one.
 
+To try it, run `issuer.py`, then `client.py SHA256:<fingerprint>` with the fingerprint of an ssh-agent key listed in `clientkeys.txt` (`ssh-add -l -E sha256` lists them).
+
 ### Token Issue Internals
 
 1. Client GETs a nonce from the issuer, also providing the client_id (the public ssh key hash), and also a state + PKCE challenge as part of the request.

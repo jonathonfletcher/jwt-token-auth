@@ -352,10 +352,10 @@ class TokenClient:
 
     def verify(self, token: Token | str) -> bool:
         if token:
-            post_response = self.transport.get(
+            verify_response = self.transport.get(
                 self.verify_endpoint, headers={"Authorization": f"Bearer {token!s}"}
             )
-            return post_response.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]
+            return verify_response.status in [http.HTTPStatus.OK, http.HTTPStatus.NO_CONTENT]
         return False
 
     @property
