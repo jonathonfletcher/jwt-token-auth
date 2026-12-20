@@ -138,12 +138,7 @@ class TokenHTTPHelper:
                             text = res.read().decode()
                             content = text
                             content_type = res.getheader("Content-Type", "")
-                            if any(
-                                [
-                                    content_type.find("application/json") >= 0,
-                                    content_type.find("text/plain") >= 0,
-                                ]
-                            ):
+                            if "application/json" in content_type or "text/plain" in content_type:
                                 with contextlib.suppress(json.decoder.JSONDecodeError):
                                     content = json.loads(text)
                         result_status = res.status

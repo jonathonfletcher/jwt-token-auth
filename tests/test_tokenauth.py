@@ -592,6 +592,16 @@ def test_client_renews_token_near_expiry(token_ttl: datetime.timedelta, renewed:
     assert (first != second) is renewed
 
 
+def test_pkce_rfc7636_vector() -> None:
+    # RFC 7636 appendix B
+    pkce = tokenauth.TokenPKCE("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert pkce.verify("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert not pkce.verify("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXl")
+    fresh = tokenauth.TokenPKCE()
+    assert "=" not in fresh.verifier + fresh.challenge
+    assert tokenauth.TokenPKCE(fresh.challenge).verify(fresh.verifier)
+
+
 class FakeAgent:
     """Stands in for paramiko.agent.Agent: offers the given keys and records close()."""
 

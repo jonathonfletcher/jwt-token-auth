@@ -6,7 +6,6 @@ import logging
 import os
 import pathlib
 import typing
-import uuid
 
 import colorlog
 import hypercorn.asyncio
@@ -39,10 +38,6 @@ app.config.from_mapping(
     {
         "DEBUG": False,
         "PORT": 5555,
-        "SECRET_KEY": uuid.uuid4().hex,
-        "SESSION_COOKIE_HTTPONLY": True,
-        "TEMPLATES_AUTO_RELOAD": True,
-        "SEND_FILE_MAX_AGE_DEFAULT": 30,
         "MAX_CONTENT_LENGTH": 8 * 1024,
         "BODY_TIMEOUT": 15,
         "RESPONSE_TIMEOUT": 15,
@@ -55,11 +50,6 @@ keyfile = pathlib.Path(os.path.join(BASEDIR, "signingkey.txt"))
 signer: typing.Final = AsyncJWTHelper(app.logger, key=TokenUtils.read_signing_key(keyfile))
 keystore: typing.Final = TokenIssuerKeyStore()
 issuer = TokenIssuer(app, signer, keystore)
-
-
-@app.before_serving
-async def _before_serving() -> None:
-    pass
 
 
 @app.after_serving

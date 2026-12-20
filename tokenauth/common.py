@@ -160,32 +160,36 @@ class AsyncJWTHelper:
 
 
 class TokenPKCE:
-    challenge: str | None
+    """RFC 7636 PKCE with S256. Without a challenge it makes a fresh verifier and its challenge (client);
+    with one it only checks verifiers against it (issuer)."""
+
+    method: typing.Final = "S256"
+
+    challenge: str
     verifier: str
-    method: str = "S256"
 
     def __init__(self, challenge: str | None = None):
-        self.challenge = challenge
         if challenge is None:
-            sha256: typing.Final = hashlib.sha256()
-            self.verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().replace("=", "")
-            sha256.update(self.verifier.encode())
-            self.challenge = base64.urlsafe_b64encode(sha256.digest()).decode().replace("=", "")
+            self.verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+            challenge = self.s256(self.verifier)
+        self.challenge = challenge
 
-    def verify(self, verifier: str, /):
-        sha256: typing.Final = hashlib.sha256()
-        sha256.update(verifier.encode())
-        challenge = base64.urlsafe_b64encode(sha256.digest()).decode().replace("=", "")
-        return hmac.compare_digest(self.challenge or "", challenge)
+    @staticmethod
+    def s256(verifier: str, /) -> str:
+        return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+    def verify(self, verifier: str, /) -> bool:
+        return hmac.compare_digest(self.challenge, self.s256(verifier))
 
 
 class TokenUtils:
     @staticmethod
     def read_signing_key(filename: os.PathLike[str] | str, /) -> ECKey | None:
-        if os.path.exists(filename):
+        try:
             with open(filename, "rb") as ifp:
                 return ECKey.from_pem(ifp.read())
-        return None
+        except FileNotFoundError:
+            return None
 
 
 @dataclasses.dataclass(frozen=True)
