@@ -39,19 +39,19 @@ if tc.use("SHA256:<HASH>"):
 
 1. Client GETs a nonce from the issuer, also providing the client_id (the public ssh key hash), and also a state + PKCE challenge as part of the request.
 
-2. Issuer responses with a nonce (16 bytes of random data) and the state provided by the client, all signed with the Issuer's private key.
+2. Issuer responses with a nonce (32 bytes of random data) and the state provided by the client, all signed with the Issuer's private key.
 
 3. Client verifies the signed response from the Issue via the Issuer's public key.
 
 3. Client uses ssh agent to sign the nonce.
 
-4. Client POSTS the signed nonce data, the state + PKCE verifier.
+4. Client POSTS the signed nonce data, the client_id, the state + PKCE verifier.
 
-5. Issuer verifies the PKCE verifier and the signature on the signed data.
+5. Issuer checks the nonce is still pending (one attempt, within `nonce_ttl`, 60 seconds by default) and that the client_id matches the GET, then verifies the PKCE verifier and the signature on the signed data.
 
 6. Issuer generates claim for the client (a dictionary) with timestamps and network, signs this with the Issuer's private key, and issues the result as a token to the client.
 
-7. Client uses the provided token in the `Authorization` http header.
+7. Client uses the provided token in the `Authorization: Bearer <token>` http header.
 
 
 ## Token Usage
@@ -83,11 +83,11 @@ if await TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
  - GET `/nonce`
 
-    initial nonce generation and private storage of the nonce, PKCE challenge, and client_id.
+    initial nonce generation and private storage of the nonce, PKCE challenge, and client_id. a client_id whose key is not in the issuer's keystore gets 401; expired entries are dropped first.
 
  - POST `/nonce`
 
-    verification of client's data (signature, PKCE, etc). token issue.
+    verification of client's data (signature, PKCE, etc). token issue, valid for `token_ttl` (12 hours by default).
 
  - GET `/jwks`
 
@@ -95,7 +95,7 @@ if await TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
  - GET `/verify`
 
-    convenience function for a client to check if their token is valid. a simple wrapper around `TokenVerifier.verify_token` where the client provides the token via the `Authorization` header.
+    convenience function for a client to check if their token is valid. a simple wrapper around `TokenVerifier.verify_token` where the client provides the token via the `Authorization: Bearer <token>` header; any other scheme gets 401.
 
 2. Issuer private key can be generated at run-time (means all tokens are invalidated asof when a Server read the updated public key via the `/jwks` route). Or stored in an Issuer config.
 

@@ -1,6 +1,5 @@
 import base64
 import collections
-import contextlib
 import dataclasses
 import datetime
 import http
@@ -8,6 +7,7 @@ import ipaddress
 import json
 import logging
 import secrets
+import time
 import typing
 
 import paramiko
@@ -22,6 +22,7 @@ class TokenIssuerItem:
     state: str
     pkce_code_challenge: str
     nonce: str
+    expires: float  # time.monotonic() deadline for the POST
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +75,15 @@ class TokenIssuerDict:
     def get(self, key: str, default: TokenIssuerItem | None = None, /) -> TokenIssuerItem | None:
         return self.cache.get(key, default)
 
+    def purge_expired(self, now: float, /) -> None:
+        """Drop entries whose deadline has passed. Entries are kept in insertion order and every
+        deadline is insertion time plus the same TTL, so the expired ones are all at the front."""
+        while self.cache:
+            key, item = next(iter(self.cache.items()))
+            if item.expires >= now:
+                break
+            del self.cache[key]
+
 
 class TokenIssuerKeyStore:
     keys: dict[str, paramiko.PKey]
@@ -103,6 +113,8 @@ class TokenIssuer:
     jwks_route: str
     verify_route: str
     well_known_route: str
+    nonce_ttl: datetime.timedelta
+    token_ttl: datetime.timedelta
 
     def __init__(
         self,
@@ -114,6 +126,8 @@ class TokenIssuer:
         jwks_route: str = "/jwks",
         verify_route: str = "/verify",
         well_known_route: str = "/.well-known/tokenauth.json",
+        nonce_ttl: datetime.timedelta = datetime.timedelta(seconds=60),
+        token_ttl: datetime.timedelta = datetime.timedelta(hours=12),
     ) -> None:
 
         self.app: typing.Final = app
@@ -126,6 +140,8 @@ class TokenIssuer:
         self.jwks_route: typing.Final = jwks_route
         self.verify_route: typing.Final = verify_route
         self.well_known_route: typing.Final = well_known_route
+        self.nonce_ttl: typing.Final = nonce_ttl
+        self.token_ttl: typing.Final = token_ttl
 
         @self.app.before_serving
         async def _setup_routes() -> None:
@@ -150,6 +166,15 @@ class TokenIssuer:
 
         return await self.signer.sign(AccessClaims.issue(duration, network, subject).to_json())
 
+    @staticmethod
+    def client_fingerprint(client_id: str, /) -> str | None:
+        """The ssh key fingerprint a client_id encodes, or None if it is not valid base64url UTF-8."""
+        try:
+            # binascii.Error, non-ASCII input and UnicodeDecodeError are all ValueError
+            return base64.urlsafe_b64decode(client_id).decode() or None
+        except ValueError:
+            return None
+
     async def route_nonce_get(self) -> quart.ResponseReturnValue:
 
         client_id: typing.Final = quart.request.args.get("client_id")
@@ -157,10 +182,21 @@ class TokenIssuer:
         code_challenge: typing.Final = quart.request.args.get("code_challenge")
         if not client_id or not state or not code_challenge:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
+        if quart.request.args.get("code_challenge_method") != TokenPKCE.method:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
+
+        fingerprint: typing.Final = self.client_fingerprint(client_id)
+        if fingerprint is None:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
+        if self.keystore.get(fingerprint) is None:
+            quart.abort(http.HTTPStatus.UNAUTHORIZED)
+
+        now: typing.Final = time.monotonic()
+        self.cacher.purge_expired(now)
 
         nonce_claim: typing.Final = {
             "client_id": client_id,
-            "nonce": secrets.token_urlsafe(16),
+            "nonce": secrets.token_urlsafe(32),  # 256 bits
             "state": state,
         }
 
@@ -169,6 +205,7 @@ class TokenIssuer:
             state=state,
             pkce_code_challenge=code_challenge,
             nonce=nonce_claim["nonce"],
+            expires=now + self.nonce_ttl.total_seconds(),
         )
 
         return await self.signer.sign(nonce_claim)
@@ -204,14 +241,18 @@ class TokenIssuer:
         # explicit delete so there can only be one attempt.
         del self.cacher[state]
 
+        if token_request.client_id != cache_item.client_id:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
+
+        if time.monotonic() > cache_item.expires:
+            quart.abort(http.HTTPStatus.BAD_REQUEST)
+
         pkce = TokenPKCE(cache_item.pkce_code_challenge)
         if not pkce.verify(pkce_code_verifier):
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
-        remote_client_id = None
-        with contextlib.suppress(Exception):
-            remote_client_id = base64.urlsafe_b64decode(cache_item.client_id).decode()
-        if not remote_client_id:
+        remote_client_id: typing.Final = self.client_fingerprint(cache_item.client_id)
+        if remote_client_id is None:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         remote_public_key = self.keystore.get(remote_client_id)
@@ -230,7 +271,7 @@ class TokenIssuer:
             quart.abort(http.HTTPStatus.BAD_REQUEST)
 
         return await self.generate_access_token(
-            datetime.timedelta(hours=12),
+            self.token_ttl,
             ipaddress.ip_network(remote_addr),
             subject=remote_client_id,
         )
@@ -249,12 +290,9 @@ class TokenIssuer:
 
     async def route_verify_get(self) -> quart.ResponseReturnValue:
 
-        authorization_header = quart.request.headers.get("authorization")
-        if not authorization_header:
-            quart.abort(http.HTTPStatus.UNAUTHORIZED)
-
-        access_token = authorization_header.split()[-1] if authorization_header.split() else ""
-        if not access_token:
+        scheme, _, access_token = quart.request.headers.get("authorization", "").strip().partition(" ")
+        access_token = access_token.strip()
+        if scheme.lower() != "bearer" or not access_token or " " in access_token:
             quart.abort(http.HTTPStatus.UNAUTHORIZED)
 
         remote_addr: typing.Final = quart.request.remote_addr

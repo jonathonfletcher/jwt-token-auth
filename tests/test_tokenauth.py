@@ -105,9 +105,14 @@ class BridgeTransport:
     """Stands in for TokenHTTPHelper: runs the synchronous client's requests
     against an in-process Quart test client on the event loop that owns it."""
 
+    post_client_id: str | None
+    statuses: list[int]
+
     def __init__(self, client: quart.typing.TestClientProtocol, loop: asyncio.AbstractEventLoop, /) -> None:
         self.client: typing.Final = client
         self.loop: typing.Final = loop
+        self.post_client_id = None
+        self.statuses = []
 
     def _run(
         self,
@@ -118,6 +123,7 @@ class BridgeTransport:
         return future.result(timeout=30)
 
     async def _result(self, response: typing.Any, /) -> tokenauth.TokenHTTPResult:
+        self.statuses.append(response.status_code)
         body: str = (await response.get_data()).decode()
         data: typing.Any = body
         if response.mimetype in ("application/json", "text/plain"):
@@ -149,6 +155,9 @@ class BridgeTransport:
             url if isinstance(url, urllib.parse.ParseResult) else urllib.parse.urlparse(url)
         )
 
+        if self.post_client_id is not None:
+            data = data | {"client_id": self.post_client_id}
+
         async def call() -> tokenauth.TokenHTTPResult:
             response = await self.client.post(
                 parsed.path, json=data, scope_base={"client": (CLIENT_ADDRESS, 50000)}
@@ -163,11 +172,16 @@ class IssuerFixture:
 
     def __init__(
         self,
+        /,
+        nonce_ttl: datetime.timedelta = datetime.timedelta(seconds=60),
+        token_ttl: datetime.timedelta = datetime.timedelta(hours=12),
     ) -> None:
         self.app: typing.Final = quart.Quart("tests")
         self.signer: typing.Final = tokenauth.AsyncJWTHelper(LOGGER)
         self.keystore: typing.Final = tokenauth.TokenIssuerKeyStore()
-        self.issuer: typing.Final = tokenauth.TokenIssuer(self.app, self.signer, self.keystore)
+        self.issuer: typing.Final = tokenauth.TokenIssuer(
+            self.app, self.signer, self.keystore, nonce_ttl=nonce_ttl, token_ttl=token_ttl
+        )
         self.client_key: typing.Final = paramiko.ECDSAKey.generate()
         self.keystore.add(f"{self.client_key.get_name()} {self.client_key.get_base64()}")
 
@@ -334,19 +348,29 @@ def run_exchange(
     fixture: IssuerFixture,
     /,
     as_agent: bool = True,
+    post_client_id: str | None = None,
+    client_id: str | None = None,
+    statuses: list[int] | None = None,
 ) -> tuple[tokenauth.Token | None, bool]:
     """Drive a TokenClient through the whole exchange against the fixture's issuer.
 
     as_agent: False signs with the in-memory PKey itself (which returns a Message).
-    """
+    post_client_id: send this client_id in the token POST instead of the one from the nonce GET.
+    client_id: use this client_id in both requests instead of the one derived from the key.
+    statuses: collects the HTTP status of every request, in order."""
 
     def exchange(
         client: tokenauth.TokenClient, transport: BridgeTransport, /
     ) -> tuple[tokenauth.Token | None, bool]:
+        transport.post_client_id = post_client_id
         if not as_agent:
             client.private_key = fixture.client_key
+        if client_id is not None:
+            client.client_id = client_id
         token = client.access_token
         result = token, token is not None and client.verify(token)
+        if statuses is not None:
+            statuses.extend(transport.statuses)
         return result
 
     return with_issuer_client(fixture, exchange)
@@ -362,5 +386,136 @@ def test_full_exchange_through_issuer(as_agent: bool) -> None:
     assert verified
 
 
+def test_issuer_rejects_expired_nonce() -> None:
+    # a negative TTL makes every nonce already expired when the client posts it back
+    token, verified = run_exchange(IssuerFixture(nonce_ttl=datetime.timedelta(seconds=-1)))
+    assert token is None
+    assert not verified
+
+
+@pytest.mark.parametrize(
+    ("header", "status"),
+    [
+        ("Bearer {token}", http.HTTPStatus.OK),
+        ("bearer  {token} ", http.HTTPStatus.OK),
+        ("Basic {token}", http.HTTPStatus.UNAUTHORIZED),
+        ("{token}", http.HTTPStatus.UNAUTHORIZED),
+        ("Bearer", http.HTTPStatus.UNAUTHORIZED),
+        ("Bearer   ", http.HTTPStatus.UNAUTHORIZED),
+        ("Bearer x {token}", http.HTTPStatus.UNAUTHORIZED),
+        (None, http.HTTPStatus.UNAUTHORIZED),
+    ],
+)
+def test_verify_route_requires_bearer(header: str | None, status: http.HTTPStatus) -> None:
+    fixture = IssuerFixture()
+    token = fixture.token()
+
+    async def call() -> int:
+        async with fixture.app.test_app() as test_app:
+            headers = {} if header is None else {"Authorization": header.format(token=token)}
+            response = await test_app.test_client().get(
+                "/verify", headers=headers, scope_base={"client": (CLIENT_ADDRESS, 50000)}
+            )
+            return response.status_code
+
+    assert asyncio.run(call()) == status
+
+
+def test_issuer_rejects_post_client_id_mismatch() -> None:
+    other = base64.urlsafe_b64encode(paramiko.ECDSAKey.generate().fingerprint.encode()).decode()
+    token, verified = run_exchange(IssuerFixture(), post_client_id=other)
+    assert token is None
+    assert not verified
+
+
+@pytest.mark.parametrize(
+    "client_id", ["é", "a", "__4=", "!!!"], ids=["non-ascii", "bad-padding", "not-utf8", "empty"]
+)
+def test_issuer_bad_client_id_is_400(client_id: str) -> None:
+    statuses: list[int] = []
+    token, _ = run_exchange(IssuerFixture(), client_id=client_id, statuses=statuses)
+    assert token is None
+    assert statuses[-1] == http.HTTPStatus.BAD_REQUEST
+
+
+def nonce_requests(
+    fixture: IssuerFixture, *client_ids: str, method: str | None = "S256"
+) -> list[tuple[int, int]]:
+    """One nonce GET per client_id inside one serving app (the issuer clears its cache when serving
+    stops): the status of each, and the number of pending entries right after it."""
+
+    async def call() -> list[tuple[int, int]]:
+        results: list[tuple[int, int]] = []
+        async with fixture.app.test_app() as test_app:
+            for index, client_id in enumerate(client_ids):
+                response = await test_app.test_client().get(
+                    "/nonce",
+                    query_string={
+                        "client_id": client_id,
+                        "state": f"state-{index}",
+                        "code_challenge": "c",
+                    }
+                    | ({} if method is None else {"code_challenge_method": method}),
+                    scope_base={"client": (CLIENT_ADDRESS, 50000)},
+                )
+                results.append((response.status_code, len(fixture.issuer.cacher.cache)))
+        return results
+
+    return asyncio.run(call())
+
+
 def client_id_of(key: paramiko.PKey, /) -> str:
     return base64.urlsafe_b64encode(key.fingerprint.encode()).decode()
+
+
+def test_nonce_get_refuses_unregistered_client() -> None:
+    fixture = IssuerFixture()
+    unregistered = client_id_of(paramiko.ECDSAKey.generate())
+    assert nonce_requests(fixture, unregistered, "é", client_id_of(fixture.client_key)) == [
+        (http.HTTPStatus.UNAUTHORIZED, 0),
+        (http.HTTPStatus.BAD_REQUEST, 0),
+        (http.HTTPStatus.OK, 1),
+    ]
+
+
+def test_nonce_get_purges_expired_entries() -> None:
+    fixture = IssuerFixture(nonce_ttl=datetime.timedelta(seconds=-1))
+    client_id = client_id_of(fixture.client_key)
+    assert nonce_requests(fixture, client_id, client_id, client_id) == [(http.HTTPStatus.OK, 1)] * 3
+
+
+@pytest.mark.parametrize("method", ["plain", "s256", "", None])
+def test_nonce_get_requires_s256(method: str | None) -> None:
+    fixture = IssuerFixture()
+    assert nonce_requests(fixture, client_id_of(fixture.client_key), method=method) == [
+        (http.HTTPStatus.BAD_REQUEST, 0)
+    ]
+
+
+def test_issuer_token_ttl() -> None:
+    token, verified = run_exchange(IssuerFixture(token_ttl=datetime.timedelta(minutes=5)))
+    assert token is not None
+    assert token.exp is not None and token.iat is not None
+    assert token.exp - token.iat == datetime.timedelta(minutes=5)
+    assert verified
+
+
+def test_nonce_is_256_bits() -> None:
+    fixture = IssuerFixture()
+
+    async def call() -> str:
+        async with fixture.app.test_app() as test_app:
+            response = await test_app.test_client().get(
+                "/nonce",
+                query_string={
+                    "client_id": client_id_of(fixture.client_key),
+                    "state": "state",
+                    "code_challenge": "c",
+                    "code_challenge_method": "S256",
+                },
+                scope_base={"client": (CLIENT_ADDRESS, 50000)},
+            )
+            return await response.get_data(as_text=True)
+
+    nonce = json.loads(fixture.signer.helper.verify(asyncio.run(call())))["nonce"]
+    assert len(base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))) == 32
