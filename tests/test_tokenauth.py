@@ -27,7 +27,6 @@ import quart
 import quart.typing
 
 import tokenauth
-import tokenauth.client
 
 LOGGER: typing.Final = logging.getLogger("tests")
 CLIENT_ADDRESS: typing.Final = "127.0.0.1"
@@ -81,6 +80,11 @@ class StaticTransport:
         self, url: str | urllib.parse.ParseResult, /, headers: dict[str, str] | None = None
     ) -> tokenauth.TokenHTTPResult:
         return tokenauth.TokenHTTPResult(http.HTTPStatus.OK, next(self.responses))
+
+    def post(
+        self, url: str | urllib.parse.ParseResult, data: dict[str, typing.Any], /
+    ) -> tokenauth.TokenHTTPResult:
+        raise AssertionError(f"unexpected POST to {url!r}")
 
 
 class AgentLikeKey:
@@ -157,7 +161,9 @@ class BridgeTransport:
 class IssuerFixture:
     """An issuer app with one registered client ssh key, plus that key."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+    ) -> None:
         self.app: typing.Final = quart.Quart("tests")
         self.signer: typing.Final = tokenauth.AsyncJWTHelper(LOGGER)
         self.keystore: typing.Final = tokenauth.TokenIssuerKeyStore()
@@ -181,13 +187,12 @@ class IssuerFixture:
         )
 
 
-def client_with_jwks(monkeypatch: pytest.MonkeyPatch, jwks: typing.Any, /) -> tokenauth.TokenClient:
+def client_with_jwks(jwks: typing.Any, /, *later: typing.Any) -> tokenauth.TokenClient:
+    """A client whose discovery and JWKS GETs get fixed answers; later GETs get *later, in order."""
     discovery = tokenauth.TokenAuthConfig(
         nonce_endpoint="/nonce", jwks_endpoint="/jwks", verify_endpoint="/verify"
     )
-    transport = StaticTransport(discovery.to_dict(), jwks)
-    monkeypatch.setattr(tokenauth.client, "TokenHTTPHelper", lambda: transport)
-    return tokenauth.TokenClient(logger=LOGGER)
+    return tokenauth.TokenClient(logger=LOGGER, transport=StaticTransport(discovery.to_dict(), jwks, *later))
 
 
 def verify(
@@ -274,9 +279,9 @@ def test_jwks_route_serves_the_signing_key(tmp_path: pathlib.Path) -> None:
     assert served == expected_jwk(key)
 
 
-def test_client_jwks_verify_issuer_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_client_jwks_verify_issuer_tokens() -> None:
     fixture = IssuerFixture()
-    client = client_with_jwks(monkeypatch, fixture.jwks())
+    client = client_with_jwks(fixture.jwks())
     assert len(client.jwks) == 1
     token = fixture.token()
     assert json.loads(client.jwks[0].verify(token))["ipn"] == f"{CLIENT_ADDRESS}/32"
@@ -285,7 +290,7 @@ def test_client_jwks_verify_issuer_tokens(monkeypatch: pytest.MonkeyPatch) -> No
     assert decoded.ipn == ipaddress.ip_network(f"{CLIENT_ADDRESS}/32")
 
 
-def test_read_signing_key_pem(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+def test_read_signing_key_pem(tmp_path: pathlib.Path) -> None:
     key = cryptography_ec.generate_private_key(cryptography_ec.SECP256R1())
     keyfile = tmp_path / "signingkey.txt"
     keyfile.write_bytes(
@@ -298,30 +303,64 @@ def test_read_signing_key_pem(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib
     loaded = tokenauth.TokenUtils.read_signing_key(keyfile)
     assert loaded is not None
     token = tokenauth.JWTHelper(LOGGER, key=loaded).sign(b'{"k": "v"}')
-    client = client_with_jwks(monkeypatch, [expected_jwk(key)])
+    client = client_with_jwks([expected_jwk(key)])
     assert json.loads(client.jwks[0].verify(token)) == {"k": "v"}
     assert tokenauth.TokenUtils.read_signing_key(tmp_path / "missing.txt") is None
 
 
-@pytest.mark.parametrize("as_agent", [True, False], ids=["agent-key-bytes", "pkey-message"])
-def test_full_exchange_through_issuer(monkeypatch: pytest.MonkeyPatch, as_agent: bool) -> None:
-    fixture = IssuerFixture()
+def with_issuer_client[T](
+    fixture: IssuerFixture,
+    fn: collections.abc.Callable[[tokenauth.TokenClient, BridgeTransport], T],
+    /,
+) -> T:
+    """Run fn on a worker thread with a TokenClient wired to the fixture's serving issuer,
+    holding the fixture's registered client key (as an agent-like key that signs to bytes)."""
 
-    def run_client(transport: BridgeTransport, /) -> tuple[tokenauth.Token | None, bool]:
-        monkeypatch.setattr(tokenauth.client, "TokenHTTPHelper", lambda: transport)
-        client = tokenauth.TokenClient(logger=LOGGER)
-        client.private_key = AgentLikeKey(fixture.client_key) if as_agent else fixture.client_key
-        client.client_id = base64.urlsafe_b64encode(fixture.client_key.fingerprint.encode()).decode()
-        token = client.access_token
-        return token, token is not None and client.verify(token)
+    def run_client(transport: BridgeTransport, /) -> T:
+        client = tokenauth.TokenClient(logger=LOGGER, transport=transport)
+        client.private_key = AgentLikeKey(fixture.client_key)
+        client.client_id = client_id_of(fixture.client_key)
+        return fn(client, transport)
 
-    async def scenario() -> tuple[tokenauth.Token | None, bool]:
+    async def scenario() -> T:
         async with fixture.app.test_app() as test_app:
             transport = BridgeTransport(test_app.test_client(), asyncio.get_running_loop())
             return await asyncio.to_thread(run_client, transport)
 
-    token, verified = asyncio.run(scenario())
+    return asyncio.run(scenario())
+
+
+def run_exchange(
+    fixture: IssuerFixture,
+    /,
+    as_agent: bool = True,
+) -> tuple[tokenauth.Token | None, bool]:
+    """Drive a TokenClient through the whole exchange against the fixture's issuer.
+
+    as_agent: False signs with the in-memory PKey itself (which returns a Message).
+    """
+
+    def exchange(
+        client: tokenauth.TokenClient, transport: BridgeTransport, /
+    ) -> tuple[tokenauth.Token | None, bool]:
+        if not as_agent:
+            client.private_key = fixture.client_key
+        token = client.access_token
+        result = token, token is not None and client.verify(token)
+        return result
+
+    return with_issuer_client(fixture, exchange)
+
+
+@pytest.mark.parametrize("as_agent", [True, False], ids=["agent-key-bytes", "pkey-message"])
+def test_full_exchange_through_issuer(as_agent: bool) -> None:
+    fixture = IssuerFixture()
+    token, verified = run_exchange(fixture, as_agent=as_agent)
     assert token is not None
     assert token.valid
     assert token.ipn == ipaddress.ip_network(f"{CLIENT_ADDRESS}/32")
     assert verified
+
+
+def client_id_of(key: paramiko.PKey, /) -> str:
+    return base64.urlsafe_b64encode(key.fingerprint.encode()).decode()

@@ -172,11 +172,13 @@ class TokenClient:
         /,
         logger: logging.Logger | None = None,
         discovery_url: urllib.parse.ParseResult = WELL_KNOWN_ENDPOINT,
+        *,
+        transport: TokenTransport | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger(__name__)
 
         self.client_id = None
-        self.transport = TokenHTTPHelper()
+        self.transport = transport or TokenHTTPHelper()
         self.private_key = None
 
         config = self._discover(discovery_url)
