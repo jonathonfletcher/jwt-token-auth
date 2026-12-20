@@ -57,17 +57,24 @@ class Token:
 
     @property
     def valid(self) -> bool:
+        return self.valid_for(datetime.timedelta(0))
+
+    def valid_for(self, margin: datetime.timedelta, /) -> bool:
+        """Valid now and still valid after margin."""
         if self.claims is None or not self.access_token_str:
             return False
 
         now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0)
-        return self.claims.issued_at <= now and self.claims.expires_at > now
+        return self.claims.issued_at <= now and self.claims.expires_at > now + margin
 
     def __str__(self) -> str:
+        """The raw token, for the Authorization header."""
         return self.access_token_str
 
     def __repr__(self) -> str:
-        return self.__str__()
+        """Redacted: repr ends up in tracebacks and logs, and the raw token is a bearer credential."""
+        exp: typing.Final = self.exp.isoformat() if self.exp else None
+        return f"{type(self).__name__}(exp={exp}, ipn={self.ipn}, valid={self.valid})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,7 +144,10 @@ class TokenHTTPHelper:
                 result_status = ex.code
                 if ex.code not in [http.HTTPStatus.NOT_FOUND]:
                     self.logger.error(f"{type(self).__name__}._request: {ex=}")
-            except urllib.error.URLError:
+            except OSError, http.client.HTTPException:
+                # URLError (connect failures) is an OSError; a timeout or a dropped connection while
+                # waiting for or reading the response reaches here unwrapped (TimeoutError,
+                # RemoteDisconnected, IncompleteRead).
                 result_status = http.HTTPStatus.REQUEST_TIMEOUT
                 self.timeout_expiry = now + datetime.timedelta(seconds=1)
 
@@ -164,18 +174,22 @@ class TokenClient:
     token_endpoint: urllib.parse.ParseResult
     jwks_endpoint: urllib.parse.ParseResult
     verify_endpoint: urllib.parse.ParseResult
+    renew_before: datetime.timedelta
 
     _access_token: Token | None
+    _agent: paramiko.agent.Agent | None
 
     def __init__(
         self,
         /,
         logger: logging.Logger | None = None,
         discovery_url: urllib.parse.ParseResult = WELL_KNOWN_ENDPOINT,
+        renew_before: datetime.timedelta = datetime.timedelta(seconds=30),
         *,
         transport: TokenTransport | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger(__name__)
+        self.renew_before = renew_before
 
         self.client_id = None
         self.transport = transport or TokenHTTPHelper()
@@ -188,6 +202,7 @@ class TokenClient:
         self.jwks = self._get_jwks(self.jwks_endpoint)
 
         self._access_token = None
+        self._agent = None
 
     def _discover(self, discovery_url: urllib.parse.ParseResult, /) -> TokenAuthConfig:
         response = self.transport.get(discovery_url)
@@ -197,21 +212,31 @@ class TokenClient:
         return config
 
     def use(self, fingerprint: str, /) -> bool:
-        self.private_key = None
-        self.client_id = None
+        """Sign with the ssh-agent key that has this fingerprint. The agent connection stays open while
+        the key is in use (an AgentKey signs through it) and is closed on a miss, on the next use() and
+        on close()."""
+        self.close()
 
-        agent = paramiko.agent.Agent()
-        for agent_key in agent.get_keys():
-            if agent_key.fingerprint == fingerprint:
-                self.private_key = agent_key
-                break
-
-        if self.private_key is None:
+        agent: typing.Final = paramiko.agent.Agent()
+        agent_key: typing.Final = next(
+            (key for key in agent.get_keys() if key.fingerprint == fingerprint), None
+        )
+        if agent_key is None:
+            agent.close()
             return False
 
-        self.client_id = base64.urlsafe_b64encode(self.private_key.fingerprint.encode()).decode()
-
+        self._agent = agent
+        self.private_key = agent_key
+        self.client_id = base64.urlsafe_b64encode(agent_key.fingerprint.encode()).decode()
         return True
+
+    def close(self) -> None:
+        """Forget the signing key and close its ssh-agent connection."""
+        if self._agent is not None:
+            self._agent.close()
+        self._agent = None
+        self.private_key = None
+        self.client_id = None
 
     def _get_jwks(self, endpoint: urllib.parse.ParseResult, /) -> list[JWTHelper]:
         response = self.transport.get(endpoint)
@@ -231,14 +256,27 @@ class TokenClient:
             helpers.append(JWTHelper(self.logger, key=key))
         return helpers
 
-    def _verifying_helper(self, token: str, /) -> tuple[JWTHelper, bytes] | None:
-        """The first issuer key that verifies the token, and the verified payload."""
+    def _first_verifying(self, token: str, /) -> tuple[JWTHelper, bytes] | None:
         for helper in self.jwks:
             try:
                 return helper, helper.verify(token)
             except TokenSignatureError:
                 continue
         return None
+
+    def _verifying_helper(self, token: str, /) -> tuple[JWTHelper, bytes] | None:
+        """The first issuer key that verifies the token, and the verified payload.
+
+        On a miss the issuer may have a new key (it makes one at each start without signingkey.txt):
+        fetch the JWKS once more, keeping the old keys if that fetch gives none."""
+        verified = self._first_verifying(token)
+        if verified is not None:
+            return verified
+        jwks: typing.Final = self._get_jwks(self.jwks_endpoint)
+        if not jwks:
+            return None
+        self.jwks = jwks
+        return self._first_verifying(token)
 
     def _get_decoded_token(self, access_token: str, /) -> Token | None:
         verified = self._verifying_helper(access_token)
@@ -325,7 +363,8 @@ class TokenClient:
 
     @property
     def access_token(self) -> Token | None:
-        if self._access_token and not self._access_token.valid:
+        """The current token, fetching a new one when there is none or it expires within renew_before."""
+        if self._access_token and not self._access_token.valid_for(self.renew_before):
             self._access_token = None
         if self._access_token is None:
             access_token_str = self._get_access_token()

@@ -35,6 +35,8 @@ if tc.use("SHA256:<HASH>"):
     token = tc.access_token
 ```
 
+`tc.close()` forgets the key and closes its ssh-agent connection (the next `use()` does too). `TokenClient(transport=...)` takes any `TokenTransport` in place of the default urllib one.
+
 ### Token Issue Internals
 
 1. Client GETs a nonce from the issuer, also providing the client_id (the public ssh key hash), and also a state + PKCE challenge as part of the request.
@@ -97,7 +99,7 @@ if await TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
     convenience function for a client to check if their token is valid. a simple wrapper around `TokenVerifier.verify_token` where the client provides the token via the `Authorization: Bearer <token>` header; any other scheme gets 401.
 
-2. Issuer private key can be generated at run-time (means all tokens are invalidated asof when a Server read the updated public key via the `/jwks` route). Or stored in an Issuer config.
+2. Issuer private key can be generated at run-time (means all tokens are invalidated asof when a Server read the updated public key via the `/jwks` route). Or stored in an Issuer config. `TokenClient` fetches `/jwks` again when none of its keys verifies, so a running client picks up a new issuer key. `TokenClient.access_token` fetches a new token when the current one expires within `renew_before` (30 seconds by default).
 
 3. Client public key fingerprints can be stored in a configuration.
 

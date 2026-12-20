@@ -12,16 +12,20 @@ import datetime
 import hashlib
 import hmac
 import http
+import http.client
 import ipaddress
 import json
 import logging
 import pathlib
 import typing
+import urllib.error
 import urllib.parse
+import urllib.request
 
 import cryptography.hazmat.primitives.asymmetric.ec as cryptography_ec
 import cryptography.hazmat.primitives.serialization as crypto_serialization
 import paramiko
+import paramiko.agent
 import pytest
 import quart
 import quart.typing
@@ -348,6 +352,7 @@ def run_exchange(
     fixture: IssuerFixture,
     /,
     as_agent: bool = True,
+    stale_jwks: bool = False,
     post_client_id: str | None = None,
     client_id: str | None = None,
     statuses: list[int] | None = None,
@@ -355,6 +360,8 @@ def run_exchange(
     """Drive a TokenClient through the whole exchange against the fixture's issuer.
 
     as_agent: False signs with the in-memory PKey itself (which returns a Message).
+    stale_jwks: replace the client's issuer keys with an unrelated key before the exchange,
+    as if the issuer had restarted with a new key.
     post_client_id: send this client_id in the token POST instead of the one from the nonce GET.
     client_id: use this client_id in both requests instead of the one derived from the key.
     statuses: collects the HTTP status of every request, in order."""
@@ -363,6 +370,8 @@ def run_exchange(
         client: tokenauth.TokenClient, transport: BridgeTransport, /
     ) -> tuple[tokenauth.Token | None, bool]:
         transport.post_client_id = post_client_id
+        if stale_jwks:
+            client.jwks = [tokenauth.JWTHelper(LOGGER, key=tokenauth.ECKey.generate().public_key())]
         if not as_agent:
             client.private_key = fixture.client_key
         if client_id is not None:
@@ -384,6 +393,24 @@ def test_full_exchange_through_issuer(as_agent: bool) -> None:
     assert token.valid
     assert token.ipn == ipaddress.ip_network(f"{CLIENT_ADDRESS}/32")
     assert verified
+
+
+def test_client_refetches_jwks_after_issuer_key_change() -> None:
+    token, verified = run_exchange(IssuerFixture(), stale_jwks=True)
+    assert token is not None
+    assert token.valid
+    assert verified
+
+
+def test_client_keeps_jwks_when_refetch_gives_none() -> None:
+    fixture = IssuerFixture()
+    stranger_nonce = tokenauth.JWTHelper(LOGGER).sign({"nonce": "n", "state": "s"})
+    # discovery, JWKS, then a nonce signed by an unknown key, then an empty JWKS on the refetch
+    client = client_with_jwks(fixture.jwks(), stranger_nonce, [])
+    client.private_key = AgentLikeKey(paramiko.ECDSAKey.generate())
+    assert client.access_token is None
+    assert len(client.jwks) == 1
+    assert json.loads(client.jwks[0].verify(fixture.token()))["ipn"] == f"{CLIENT_ADDRESS}/32"
 
 
 def test_issuer_rejects_expired_nonce() -> None:
@@ -426,6 +453,25 @@ def test_issuer_rejects_post_client_id_mismatch() -> None:
     token, verified = run_exchange(IssuerFixture(), post_client_id=other)
     assert token is None
     assert not verified
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("timed out"),
+        http.client.RemoteDisconnected("closed"),
+        http.client.IncompleteRead(b""),
+        urllib.error.URLError("refused"),
+    ],
+    ids=["timeout", "remote-disconnected", "incomplete-read", "url-error"],
+)
+def test_http_helper_maps_transport_errors(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    def fail(*args: object, **kwargs: object) -> typing.NoReturn:
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    result = tokenauth.TokenHTTPHelper().get("http://127.0.0.1:9/")
+    assert result == tokenauth.TokenHTTPResult(http.HTTPStatus.REQUEST_TIMEOUT, None)
 
 
 @pytest.mark.parametrize(
@@ -498,6 +544,77 @@ def test_issuer_token_ttl() -> None:
     assert token.exp is not None and token.iat is not None
     assert token.exp - token.iat == datetime.timedelta(minutes=5)
     assert verified
+
+
+@pytest.mark.parametrize(
+    ("token_ttl", "renewed"),
+    [(datetime.timedelta(hours=1), False), (datetime.timedelta(seconds=20), True)],
+    ids=["plenty-left", "inside-renew-margin"],
+)
+def test_client_renews_token_near_expiry(token_ttl: datetime.timedelta, renewed: bool) -> None:
+    def twice(client: tokenauth.TokenClient, _: BridgeTransport, /) -> tuple[str | None, str | None]:
+        # renew_before defaults to 30 seconds
+        first, second = client.access_token, client.access_token
+        return (None if first is None else str(first)), (None if second is None else str(second))
+
+    first, second = with_issuer_client(IssuerFixture(token_ttl=token_ttl), twice)
+    assert first is not None and second is not None
+    assert (first != second) is renewed
+
+
+class FakeAgent:
+    """Stands in for paramiko.agent.Agent: offers the given keys and records close()."""
+
+    created: typing.ClassVar[list[FakeAgent]] = []
+
+    def __init__(self) -> None:
+        self.closed = False
+        FakeAgent.created.append(self)
+
+    def get_keys(self) -> tuple[AgentLikeKey, ...]:
+        return FAKE_AGENT_KEYS
+
+    def close(self) -> None:
+        self.closed = True
+
+
+FAKE_AGENT_KEYS: typing.Final = (
+    AgentLikeKey(paramiko.ECDSAKey.generate()),
+    AgentLikeKey(paramiko.ECDSAKey.generate()),
+)
+
+
+def test_client_use_closes_unused_agent_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(paramiko.agent, "Agent", FakeAgent)
+    FakeAgent.created.clear()
+    client = client_with_jwks([])
+    first, second = FAKE_AGENT_KEYS
+
+    assert not client.use("SHA256:missing")
+    assert [agent.closed for agent in FakeAgent.created] == [True]
+    assert client.private_key is None and client.client_id is None
+
+    assert client.use(first.fingerprint)
+    assert client.private_key is first
+    assert [agent.closed for agent in FakeAgent.created] == [True, False]
+
+    assert client.use(second.fingerprint)
+    assert client.private_key is second
+    assert [agent.closed for agent in FakeAgent.created] == [True, True, False]
+
+    client.close()
+    assert [agent.closed for agent in FakeAgent.created] == [True, True, True]
+    assert client.private_key is None and client.fingerprint is None
+
+
+def test_token_repr_hides_the_token() -> None:
+    fixture = IssuerFixture()
+    raw = fixture.token()
+    token = tokenauth.Token(raw, fixture.signer.helper)
+    assert str(token) == raw
+    assert raw not in repr(token)
+    assert raw.split(".")[2] not in repr(token)
+    assert repr(token).startswith("Token(exp=") and "valid=True" in repr(token)
 
 
 def test_nonce_is_256_bits() -> None:
