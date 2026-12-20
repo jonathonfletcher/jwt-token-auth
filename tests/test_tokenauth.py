@@ -23,6 +23,8 @@ import urllib.parse
 import urllib.request
 
 import cryptography.hazmat.primitives.asymmetric.ec as cryptography_ec
+import cryptography.hazmat.primitives.asymmetric.ed25519 as cryptography_ed25519
+import cryptography.hazmat.primitives.asymmetric.mldsa as cryptography_mldsa
 import cryptography.hazmat.primitives.serialization as crypto_serialization
 import paramiko
 import paramiko.agent
@@ -540,7 +542,7 @@ def nonce_requests(
     return asyncio.run(call())
 
 
-def client_id_of(key: paramiko.PKey, /) -> str:
+def client_id_of(key: tokenauth.SSHSigningKey, /) -> str:
     return base64.urlsafe_b64encode(key.fingerprint.encode()).decode()
 
 
@@ -702,3 +704,158 @@ def test_nonce_is_256_bits() -> None:
 
     nonce = json.loads(fixture.signer.helper.verify(asyncio.run(call())))["nonce"]
     assert len(base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))) == 32
+
+
+OPENSSH_DATA: typing.Final = pathlib.Path(__file__).parent / "data" / "openssh"
+MLDSA44_ED25519: typing.Final = tokenauth.MLDSA44Ed25519Key
+
+
+def ssh_string(value: bytes, /) -> bytes:
+    return len(value).to_bytes(4) + value
+
+
+def openssh_kat() -> dict[str, bytes]:
+    """The composite-signatures test vector that OpenSSH's own unit tests check."""
+    raw: dict[str, str] = json.loads((OPENSSH_DATA / "draft-ietf-lamps-pq-composite-sigs.json").read_text())
+    return {name: base64.b64decode(value) for name, value in raw.items()}
+
+
+def openssh_sshsig() -> tuple[tokenauth.MLDSA44Ed25519Key, bytes, bytes]:
+    """OpenSSH's ssh-mldsa44-ed25519 sshsig fixture, as (key, the bytes OpenSSH signed, signature blob).
+    The signed bytes are built as PROTOCOL.sshsig says."""
+    lines = (OPENSSH_DATA / "sshsig-mldsa44-ed25519.sig").read_text().strip().splitlines()
+    raw = base64.b64decode("".join(lines[1:-1]))
+    assert raw[:6] == b"SSHSIG"
+    fields = paramiko.Message(raw[6:])
+    assert fields.get_int() == 1
+    public, namespace, _reserved = fields.get_binary(), fields.get_binary(), fields.get_binary()
+    hash_algorithm, signature = fields.get_text(), fields.get_binary()
+    assert namespace == (OPENSSH_DATA / "sshsig-namespace").read_bytes()
+    assert public == base64.b64decode((OPENSSH_DATA / "sshsig-mldsa44-ed25519.pub").read_text().split()[1])
+    digest = hashlib.new(hash_algorithm, (OPENSSH_DATA / "sshsig-signed-data").read_bytes()).digest()
+    signed = b"SSHSIG" + ssh_string(namespace) + ssh_string(b"") + ssh_string(hash_algorithm.encode())
+    return tokenauth.MLDSA44Ed25519Key(public), signed + ssh_string(digest), signature
+
+
+def test_mldsa44_ed25519_fingerprint_matches_openssh() -> None:
+    keystore = tokenauth.TokenIssuerKeyStore()
+    keystore.add((OPENSSH_DATA / "mldsa44_ed25519_1.pub").read_text())
+    expected = (OPENSSH_DATA / "mldsa44_ed25519_1.fp").read_text().strip()
+    assert isinstance(keystore.get(expected), tokenauth.MLDSA44Ed25519Key)
+
+
+def test_mldsa44_ed25519_verifies_openssh_signatures() -> None:
+    key, signed, signature = openssh_sshsig()
+    assert key.verify_ssh_sig(signed, paramiko.Message(signature))
+
+    kat = openssh_kat()
+    kat_key = tokenauth.MLDSA44Ed25519Key(ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(kat["pk"]))
+    kat_signature = ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(kat["s"])
+    assert kat_key.verify_ssh_sig(kat["m"], paramiko.Message(kat_signature))
+
+
+def flip(value: bytes, index: int, /) -> bytes:
+    return value[:index] + bytes([value[index] ^ 1]) + value[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    "case", ["other-data", "mldsa-half", "ed25519-half", "other-name", "short", "trailing-byte"]
+)
+def test_mldsa44_ed25519_rejects_bad_signatures(case: str) -> None:
+    key, data, signature = openssh_sshsig()
+    name, composite = MLDSA44_ED25519.ssh_strings(signature) or (b"", b"")
+    extra = b""
+    match case:
+        case "other-data":
+            data += b"x"
+        case "mldsa-half":
+            composite = flip(composite, 0)
+        case "ed25519-half":
+            composite = flip(composite, len(composite) - 1)
+        case "other-name":
+            name = b"ssh-ed25519"
+        case "short":
+            composite = composite[:-1]
+        case "trailing-byte":
+            extra = b"\x00"
+        case _:
+            raise AssertionError(case)
+    assert not key.verify_ssh_sig(data, paramiko.Message(ssh_string(name) + ssh_string(composite) + extra))
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        ssh_string(b"ssh-ed25519") + ssh_string(bytes(1344)),
+        ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(bytes(1343)),
+        ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(bytes(1344)) + b"\x00",
+        ssh_string(MLDSA44_ED25519.NAME.encode()),
+    ],
+    ids=["other-name", "short-key", "trailing-byte", "no-key"],
+)
+def test_keystore_rejects_malformed_mldsa44_ed25519_key(blob: bytes) -> None:
+    with pytest.raises(ValueError):
+        tokenauth.TokenIssuerKeyStore().add(f"{MLDSA44_ED25519.NAME} {base64.b64encode(blob).decode()}")
+
+
+class MLDSA44Ed25519TestKey:
+    """A ssh-mldsa44-ed25519 private key that signs as OpenSSH's ssh-mldsa-eddsa.c does."""
+
+    def __init__(self, seed: bytes, /) -> None:
+        """seed is the 32-byte ML-DSA seed then the 32-byte Ed25519 seed, OpenSSH's private key form."""
+        self.mldsa: typing.Final = cryptography_mldsa.MLDSA44PrivateKey.from_seed_bytes(seed[:32])
+        self.ed25519: typing.Final = cryptography_ed25519.Ed25519PrivateKey.from_private_bytes(seed[32:])
+        public = self.mldsa.public_key().public_bytes_raw() + self.ed25519.public_key().public_bytes_raw()
+        self.blob: typing.Final = ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(public)
+        self.public: typing.Final = tokenauth.MLDSA44Ed25519Key(self.blob)
+
+    def get_base64(self) -> str:
+        return base64.b64encode(self.blob).decode()
+
+    def sign_ssh_data(self, data: bytes, /) -> bytes:
+        message = self.public.message(data)
+        composite = self.mldsa.sign(message, MLDSA44_ED25519.LABEL) + self.ed25519.sign(message)
+        return ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(composite)
+
+
+class MLDSA44Ed25519Agent(paramiko.agent.AgentSSH):
+    """Stands in for an OpenSSH 10.6 ssh-agent holding one ssh-mldsa44-ed25519 key: it answers the
+    sign requests a real paramiko AgentKey sends, and records each request's data and flags."""
+
+    def __init__(self, key: MLDSA44Ed25519TestKey, /) -> None:
+        super().__init__()
+        self.key: typing.Final = key
+        self.requests: list[tuple[bytes, int]] = []
+
+    def _send_message(self, msg: paramiko.Message, /) -> tuple[int, paramiko.Message]:
+        request = paramiko.Message(msg.asbytes())
+        assert request.get_byte() == paramiko.agent.cSSH2_AGENTC_SIGN_REQUEST
+        blob, data, flags = request.get_binary(), request.get_binary(), request.get_int()
+        assert blob == self.key.blob
+        self.requests.append((data, flags))
+        reply = paramiko.Message()
+        reply.add_string(self.key.sign_ssh_data(data))
+        return paramiko.agent.SSH2_AGENT_SIGN_RESPONSE, paramiko.Message(reply.asbytes())
+
+
+def test_full_exchange_with_mldsa44_ed25519_agent_key() -> None:
+    kat = openssh_kat()
+    signer = MLDSA44Ed25519TestKey(kat["sk"])
+    assert signer.blob == ssh_string(MLDSA44_ED25519.NAME.encode()) + ssh_string(kat["pk"])
+    fixture = IssuerFixture()
+    fixture.keystore.add(f"{MLDSA44_ED25519.NAME} {signer.get_base64()}")
+    agent = MLDSA44Ed25519Agent(signer)
+    agent_key = paramiko.agent.AgentKey(agent, signer.blob)
+    assert agent_key.fingerprint == signer.public.fingerprint
+
+    def exchange(
+        client: tokenauth.TokenClient, transport: BridgeTransport, /
+    ) -> tuple[tokenauth.Token | None, bool]:
+        client.private_key = agent_key
+        client.client_id = client_id_of(agent_key)
+        token = client.access_token
+        return token, token is not None and client.verify(token)
+
+    token, verified = with_issuer_client(fixture, exchange)
+    assert token is not None and token.valid and verified
+    assert [flags for _data, flags in agent.requests] == [0]

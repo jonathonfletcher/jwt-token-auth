@@ -14,6 +14,7 @@ import paramiko
 import quart
 
 from .common import AccessClaims, AsyncJWTHelper, TokenAuthConfig, TokenPKCE, TokenVerifier
+from .sshkey import MLDSA44Ed25519Key
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,18 +86,34 @@ class TokenIssuerDict:
             del self.cache[key]
 
 
+class SSHVerifyingKey(typing.Protocol):
+    """A client's ssh public key: a paramiko PKey, or a key type paramiko lacks."""
+
+    @property
+    def fingerprint(self) -> str: ...
+
+    def verify_ssh_sig(self, data: bytes, msg: paramiko.Message, /) -> bool: ...
+
+
 class TokenIssuerKeyStore:
-    keys: dict[str, paramiko.PKey]
+    keys: dict[str, SSHVerifyingKey]
 
     def __init__(self) -> None:
         self.keys = {}
 
     def add(self, key: str, /) -> None:
+        """Register an authorized_keys-style line. paramiko reads every key type it knows;
+        ssh-mldsa44-ed25519, which it does not, is read here."""
         key_type, key_base64 = key.split()[:2]
-        public_key = paramiko.PKey.from_type_string(key_type, base64.b64decode(key_base64))
+        blob: typing.Final = base64.b64decode(key_base64)
+        public_key: SSHVerifyingKey
+        if key_type == MLDSA44Ed25519Key.NAME:
+            public_key = MLDSA44Ed25519Key(blob)
+        else:
+            public_key = paramiko.PKey.from_type_string(key_type, blob)
         self.keys[public_key.fingerprint] = public_key
 
-    def get(self, fingerprint: str, /) -> paramiko.PKey | None:
+    def get(self, fingerprint: str, /) -> SSHVerifyingKey | None:
         return self.keys.get(fingerprint)
 
     def clear(self) -> None:

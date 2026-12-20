@@ -13,8 +13,10 @@ from .common import TokenPKCE as TokenPKCE
 from .common import TokenSignatureError as TokenSignatureError
 from .common import TokenUtils as TokenUtils
 from .common import TokenVerifier as TokenVerifier
+from .issuer import SSHVerifyingKey as SSHVerifyingKey
 from .issuer import TokenIssuer as TokenIssuer
 from .issuer import TokenIssuerDict as TokenIssuerDict
 from .issuer import TokenIssuerItem as TokenIssuerItem
 from .issuer import TokenIssuerKeyStore as TokenIssuerKeyStore
 from .issuer import TokenRequest as TokenRequest
+from .sshkey import MLDSA44Ed25519Key as MLDSA44Ed25519Key

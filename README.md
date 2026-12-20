@@ -105,6 +105,8 @@ if await TokenVerifier.verify_token(token, client_ip, issuer_public_key):
 
 3. Client public key fingerprints can be stored in a configuration.
 
+    `clientkeys.txt` holds one `<key type> <base64 key> [comment]` line per client (no authorized_keys options, comments or blank lines). Any key type paramiko reads works, and so does `ssh-mldsa44-ed25519`, the hybrid post-quantum key OpenSSH 10.6 enabled. Paramiko cannot read that type, so `MLDSA44Ed25519Key` (in `tokenauth/sshkey.py`) verifies it, following OpenSSH 10.6p2's `ssh-mldsa-eddsa.c`. Supporting it does not require it: classical keys keep working. The client needs no change, because paramiko's agent keys pass a key type they do not know straight through to the agent. Holding such a key needs an OpenSSH 10.6 or later `ssh-agent`. Verifying one needs cryptography 48.0.0 or later, the first release whose standard wheels have ML-DSA (47.0.0 had it only with AWS-LC or BoringSSL), hence the floor in `requirements.txt`. The tests check this against OpenSSH's own fixtures (`tests/data/openssh/`), but not yet against a running 10.6 agent.
+
 4. Issuer public key can be requested from the Issuer or stored in a configuration.
 
 5. Issuer can produce a token outside of the client verification with:

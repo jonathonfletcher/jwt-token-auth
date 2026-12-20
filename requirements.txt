@@ -1,5 +1,5 @@
 colorlog
-cryptography
+cryptography>=48.0.0
 hypercorn
 paramiko
 PyJWT[crypto]
